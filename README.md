@@ -2,7 +2,7 @@
 
 **Turn a Dahua camera's own person and vehicle detection, and a video doorbell's button, into Indigo sensors.**
 
-**Version:** 1.25 | **Author:** CliveS & Claude | **Needs:** Indigo 2022.1 or later
+**Version:** 1.26 | **Author:** CliveS & Claude | **Needs:** Indigo 2022.1 or later
 
 **[Read the full guide](https://highsteads.github.io/DahuaEvents/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -46,6 +46,8 @@ The plugin uses one camera username and password for every camera.
 The [full guide](https://highsteads.github.io/DahuaEvents/) goes through each step, explains what to switch on in the camera, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.26** — Devices made before 1.22 could not show **Camera refused the login**, and some made before 1.20 could not show **No rule drawn on the camera**, because Indigo kept the list of states each device was made with and refused the newer ones, logging an error. Now each device asks Indigo to read the list again when it starts.
 
 **v1.25** — A detection could reach Indigo up to five seconds late, or its end could, because the message sat unseen inside the plugin until the camera next sent anything. Now every message is passed on as soon as it arrives.
 

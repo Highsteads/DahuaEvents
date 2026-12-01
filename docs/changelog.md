@@ -7,6 +7,10 @@ nav_order: 10
 
 The newest version is at the top.
 
+## 1.26 — 1 December 2026
+
+**Camera refused the login now shows.** Indigo keeps its own copy of each device's list of states, taken when the device was made, and does not look at the plugin's list again. So a device made before 1.22 could not show **Camera refused the login**, and one made before 1.20 could not show **No rule drawn on the camera**: Indigo refused the change and logged an error instead. Every device in this house was affected. Now each device asks Indigo to read the plugin's list again when it starts, so every status the plugin knows can be shown.
+
 ## 1.25 — 1 November 2026
 
 **Detections passed on as soon as they arrive.** The plugin waits for the camera's connection to have something new, then reads it. But the part of Python that reads the connection takes in more than it is asked for and keeps the rest aside, and the plugin's wait could not see that. So a message could sit there, already received, until the camera next sent anything, which is its "still here" message every five seconds. It happened when a long message, or two messages close together, arrived at once, and more often with cameras that send their stream in pieces of a stated size (called chunked). It affected a detection starting as much as one stopping, so a device could switch on late, or stay on longer than it should. Now the plugin looks in that store first, every time. It made no difference to how fast the plugin stops.

@@ -58,11 +58,16 @@ class FakeDevice:
                             "holdOverride": override}
         self.states = {"onOffState": False}
         self.errorState = ""
+        self.calls = []                 # order of server calls, for ordering tests
 
     def updateStateOnServer(self, key, value, clearErrorState=True):
+        self.calls.append(("updateStateOnServer", key))
         self.states[key] = value
         if clearErrorState:
             self.errorState = ""
+
+    def stateListOrDisplayStateIdChanged(self):
+        self.calls.append(("stateListOrDisplayStateIdChanged", None))
 
     def setErrorStateOnServer(self, value):
         self.errorState = value

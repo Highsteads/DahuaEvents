@@ -53,7 +53,12 @@
 #              1.25 (01-11-2026) passes on events as soon as they arrive. Some
 #              could wait in Python's own read-ahead buffer, unseen, until the
 #              camera next sent anything (up to 5 seconds), see dahua_worker 1.3.
-# Version:     1.25
+#              1.26 (01-12-2026) asks Indigo for each device's state list
+#              again when the device starts, before any state write. Indigo
+#              keeps a device's own copy and never re-reads Devices.xml, so
+#              devices made before 1.22 refused "loginRefused" (and some
+#              before 1.20 refused "noRule") as an invalid enumeration value.
+# Version:     1.26
 try:
     import indigo
 except ImportError:
@@ -99,7 +104,7 @@ except ImportError:
 # ============================================================
 
 PLUGIN_ID      = "com.clives.indigoplugin.dahuaevents"
-PLUGIN_VERSION = "1.25"
+PLUGIN_VERSION = "1.26"
 
 DEFAULT_HOLD_SECONDS = 20
 
@@ -493,6 +498,7 @@ class Plugin(indigo.PluginBase):
     # --------------------------------------------------------
 
     def deviceStartComm(self, dev):
+        dev = self._refresh_state_list(dev)
         address = dev.pluginProps.get("address", "").strip()
         klass   = dev.pluginProps.get("detectionClass", "person")
         if not address:
@@ -748,6 +754,26 @@ class Plugin(indigo.PluginBase):
         """The union of event codes the devices on this camera actually need."""
         return {CLASS_CODES[route_class(k)] for k in self._by_camera.get(address, {})
                 if route_class(k) in CLASS_CODES} or set(dahua_probe.SMART_CODES)
+
+    def _refresh_state_list(self, dev):
+        """Ask Indigo to read this device's states from Devices.xml again, and
+        return the re-fetched device.
+
+        Indigo keeps each device's own copy of its state list and never re-reads
+        Devices.xml for it, so a streamState option added in a later release
+        (noRule in 1.20, loginRefused in 1.22) is refused with "invalid
+        enumeration value" on every device made before it. Seen live on
+        01-12-2026: all 13 devices lacked streamState.loginRefused and seven
+        lacked noRule, and the Drive camera's refused login could not be shown.
+        It runs before the first state write (1.26). A failure here is logged and
+        the device starts anyway: a stale list costs one status, not the device.
+        """
+        try:
+            dev.stateListOrDisplayStateIdChanged()
+            return indigo.devices[dev.id]        # re-fetch: the old object is stale
+        except Exception:
+            self.logger.exception(f"could not refresh the state list of {dev.name}")
+            return dev
 
     def _mark_error(self, dev, reason):
         try:
