@@ -1,7 +1,7 @@
 #! /usr/bin/env python
 # -*- coding: utf-8 -*-
 # Filename:    test_dh2_fixes.py
-# Description: 1.26.2 (deep review 07-12-2026, batch DH2). Held 1.26.1 for one
+# Description: 1.26.2, then 1.26.3 (DH3 tests at the end) (deep review 07-12-2026, batch DH2). Held 1.26.1 for one
 #              fault and carried its audit's items, plus the DH2 findings:
 #                - a "could not tell" device is asked again once per camera
 #                  worker, not at every five-minute "connected" (the hold)
@@ -66,7 +66,7 @@ class Device(FakeDevice):
 
 
 def _plugin(*devices, user="viewer", password="made-up"):
-    p = plugin_module.Plugin(plugin_module.PLUGIN_ID, "DahuaEvents", "1.26.2",
+    p = plugin_module.Plugin(plugin_module.PLUGIN_ID, "DahuaEvents", "1.26.3",
                              {"holdSeconds": "20", "maxDetectionMinutes": "10",
                               "dahuaUser": user, "dahuaPass": password})
     _register(p, *devices)
@@ -722,3 +722,80 @@ def test_switching_by_hand_writes_nothing_and_warns_once(name):
     assert dev.calls == []
     warnings = _warnings(p)
     assert len(warnings) == 1 and "read-only" in warnings[0], warnings
+
+
+# ============================================================ 1.26.3 (DH3)
+
+def test_saving_the_camera_dialog_unchanged_leaves_a_drifted_group_alone(created):
+    a = Device(1, "Gate Person", address=ADDRESS, channel="1")
+    b = Device(2, "Gate Vehicle", address=OTHER, klass="vehicle", channel="3")
+    p = _plugin(a, b)
+    values, _e = p.getDeviceFactoryUiValues([1, 2])
+    p.closedDeviceFactoryUi(dict(values), False, [1, 2])
+    assert a.replaced == [] and b.replaced == []
+    assert b.pluginProps["address"] == OTHER and b.pluginProps["channel"] == "3"
+
+
+@pytest.mark.parametrize("stored", ["01", " 1", "1 "])
+def test_an_unchanged_save_reads_a_stored_channel_in_any_form(created, stored):
+    # 1.26.3 audit: a first device storing "01" made an unchanged save look like
+    # a channel change and moved the drifted device onto channel 1.
+    a = Device(1, "Gate Person", address=ADDRESS, channel=stored)
+    b = Device(2, "Gate Vehicle", address=OTHER, klass="vehicle", channel="3")
+    p = _plugin(a, b)
+    values, _e = p.getDeviceFactoryUiValues([1, 2])
+    p.closedDeviceFactoryUi(dict(values), False, [1, 2])
+    assert b.replaced == []
+    assert b.pluginProps["channel"] == "3"
+
+
+def test_a_real_address_change_still_reaches_a_drifted_group(created):
+    a = Device(1, "Gate Person", address=ADDRESS, channel="1")
+    b = Device(2, "Gate Vehicle", address=OTHER, klass="vehicle", channel="3")
+    p = _plugin(a, b)
+    values, _e = p.getDeviceFactoryUiValues([1, 2])
+    p.closedDeviceFactoryUi(dict(values, address="192.0.2.99"), False, [1, 2])
+    assert a.pluginProps["address"] == "192.0.2.99"
+    assert b.pluginProps["address"] == "192.0.2.99"
+    assert a.pluginProps["channel"] == "1" and b.pluginProps["channel"] == "3"
+
+
+def test_a_real_channel_change_still_reaches_a_drifted_group(created):
+    a = Device(1, "Gate Person", address=ADDRESS, channel="1")
+    b = Device(2, "Gate Vehicle", address=OTHER, klass="vehicle", channel="3")
+    p = _plugin(a, b)
+    values, _e = p.getDeviceFactoryUiValues([1, 2])
+    p.closedDeviceFactoryUi(dict(values, channel="5"), False, [1, 2])
+    assert a.pluginProps["channel"] == "5" and b.pluginProps["channel"] == "5"
+    assert a.pluginProps["address"] == ADDRESS and b.pluginProps["address"] == OTHER
+
+
+def test_300_reaffirms_in_one_connection_give_one_recheck_per_device():
+    p, _dev, calls = _settling_plugin()
+    p._start_settle(1, ADDRESS, "person")
+    _connected(p, times=300)
+    assert len(calls) == 2, calls                     # the start-up check, one re-check
+
+
+def test_a_drop_and_reconnect_allows_exactly_one_more_recheck():
+    p, _dev, calls = _settling_plugin()
+    p._start_settle(1, ADDRESS, "person")
+    _connected(p, times=50)
+    assert len(calls) == 2
+    p._statuses.put((ADDRESS, "reconnecting", "the connection failed", 2))
+    p._drain_statuses()
+    _connected(p, times=300)                          # the same worker, a new connection
+    assert len(calls) == 3, calls
+    _connected(p, times=50)
+    assert len(calls) == 3, calls
+
+
+def test_a_drop_of_another_camera_does_not_reopen_this_cameras_recheck():
+    p, _dev, calls = _settling_plugin()
+    p._start_settle(1, ADDRESS, "person")
+    _connected(p, times=5)
+    p._worker_gen[OTHER] = 7
+    p._statuses.put((OTHER, "reconnecting", "x", 7))
+    p._drain_statuses()
+    _connected(p, times=5)
+    assert len(calls) == 2, calls

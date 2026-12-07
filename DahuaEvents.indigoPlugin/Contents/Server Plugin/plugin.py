@@ -82,7 +82,13 @@
 #              ticks the detections a camera already has and passes a changed
 #              address, channel or hold to its devices; a bad hold override is
 #              refused; and yesterday's count is cleared at start.
-# Version:     1.26.2
+#              1.26.3 (07-12-2026) fixes batch DH3: the camera dialog passes a
+#              changed address or channel to the camera's devices only when it
+#              was changed in the dialog, so saving it unchanged no longer
+#              moves devices that had drifted apart; and a "could not tell"
+#              device is asked again once per connection, truly: a drop lets the
+#              next connect ask once more.
+# Version:     1.26.3
 try:
     import indigo
 except ImportError:
@@ -129,7 +135,7 @@ except ImportError:
 # ============================================================
 
 PLUGIN_ID      = "com.clives.indigoplugin.dahuaevents"
-PLUGIN_VERSION = "1.26.2"
+PLUGIN_VERSION = "1.26.3"
 
 DEFAULT_HOLD_SECONDS = 20
 
@@ -250,6 +256,15 @@ def parse_channel(raw):
     return False, None
 
 
+def _canonical_channel(raw):
+    """A stored channel in the form the camera dialog saves it: "" for blank,
+    the plain number for a valid one ("01" -> "1"), the stripped text otherwise."""
+    ok, value = parse_channel(raw)
+    if not ok:
+        return str(raw if raw is not None else "").strip()
+    return "" if value is None else str(value)
+
+
 def route_key(klass, channel):
     """How a device is filed under its camera in Plugin._by_camera. A device for
     every channel keeps the plain class name it has always had; one channel's
@@ -354,6 +369,7 @@ class Plugin(indigo.PluginBase):
         self._unsettled  = {}                # address -> device ids last judged UNREACHABLE
         self._rechecked  = {}                # device id -> worker generation under which its
                                               # "could not tell" was last asked again
+                                              # (cleared when that connection drops, 1.26.3)
         self._stopping   = []                # workers told to stop, joined at shutdown
         self._down       = {}                # address -> stream outage record (warnings)
         self._written    = {}                # device id -> onOffState last written
@@ -1195,6 +1211,12 @@ class Plugin(indigo.PluginBase):
             # left out: the worker re-affirms it every few minutes while
             # healthy, and a fresh connection carries no news about old events.
             self._stream_lost(address)
+            # A drop also ends the connection a re-check was made on, so the
+            # next connect may ask each "could not tell" device once more
+            # (1.26.3). The re-affirms of one connection never reach here.
+            with self._settle_lock:
+                for dev_id in list(self._by_camera.get(address, {}).values()):
+                    self._rechecked.pop(dev_id, None)
         if status == WORKER_STOPPED:
             # A worker we stopped on purpose. Since 1.18 that happens while
             # the plugin runs (a camera's stream is replaced when a second
@@ -1304,15 +1326,16 @@ class Plugin(indigo.PluginBase):
         """Ask again about each device of this camera whose last check could not
         tell (1.26.1): the stream connecting shows the camera is there now.
 
-        At most once per device per camera worker (1.26.2), `gen` being the
-        generation of the worker whose "connected" this is. The worker says
+        At most once per device per connection (1.26.2, 1.26.3), `gen` being the
+        generation of the worker whose "connected" this is. A drop (any status
+        but "connected") forgets the re-check, so a reconnect may ask once more. The worker says
         "connected" again every five minutes while its stream is up, and in 1.26.1
         each of those asked again: a device whose check kept failing while the
         stream was up was asked every five minutes, logged an error each time and
         flipped from Connected to Reconnecting. Now a "could not tell" that comes
-        back from the re-check stands until the camera's worker is replaced (a
-        restart, new details, a device needing another detection) or someone
-        sends a status request. A device whose check is still running when the
+        back from the re-check stands until the stream drops and connects again, the
+        camera's worker is replaced (a restart, new details, a device needing
+        another detection) or someone sends a status request. A device whose check is still running when the
         stream first connects is caught by the next "connected" instead."""
         due = []
         with self._settle_lock:
@@ -1687,21 +1710,38 @@ class Plugin(indigo.PluginBase):
 
         The dialog shows these and accepted a change without a word, but only
         newly made devices ever took it. Now a device whose own value differs is
-        updated. A new address or channel restarts the device, as an edit in its
-        own dialog does. The hold is passed on only when it was changed in the
-        dialog, judged against the hold the devices share (_shared_hold), so a
-        device given its own hold in its own settings keeps it."""
+        updated, when the dialog's value was changed. A new address or channel
+        restarts the device, as an edit in its own dialog does. Address, channel and hold are each passed on only when
+        changed in the dialog (1.26.3), judged against what the dialog was
+        filled with (the hold against _shared_hold), so a device given its own
+        value in its own settings keeps it."""
         if not devices:
             return
         shared_hold = self._shared_hold(devices)
+        # Judged like the hold (1.26.3): against what the dialog was filled with
+        # (the first device with an address, as getDeviceFactoryUiValues does),
+        # so saving it unchanged leaves devices that have drifted apart alone.
+        shown_address, shown_channel = "", ""
+        for dev in devices:
+            if dev.pluginProps.get("address"):
+                shown_address = dahua_probe.ascii_only(
+                    str(dev.pluginProps.get("address") or "")).strip()
+                shown_channel = _canonical_channel(dev.pluginProps.get("channel", ""))
+                break
+        address_changed = bool(address) and address != shown_address
+        # Both sides in parse_channel's form, so a stored "01" or " 2" is not
+        # read as a change on an unchanged save.
+        channel_changed = channel_prop != shown_channel
         for dev in devices:
             try:
                 props = dict(dev.pluginProps)
                 changed = []
-                if address and str(props.get("address", "") or "").strip() != address:
+                if (address_changed
+                        and str(props.get("address", "") or "").strip() != address):
                     props["address"] = address
                     changed.append("address")
-                if str(props.get("channel", "") or "").strip() != channel_prop:
+                if (channel_changed
+                        and _canonical_channel(props.get("channel", "")) != channel_prop):
                     props["channel"] = channel_prop
                     changed.append("channel")
                 if (hold != shared_hold

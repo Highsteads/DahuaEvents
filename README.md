@@ -2,7 +2,7 @@
 
 **Turn a Dahua camera's own person and vehicle detection, and a video doorbell's button, into Indigo sensors.**
 
-**Version:** 1.26.2 | **Author:** CliveS & Claude | **Needs:** Indigo 2022.1 or later
+**Version:** 1.26.3 | **Author:** CliveS & Claude | **Needs:** Indigo 2022.1 or later
 
 **[Read the full guide](https://highsteads.github.io/DahuaEvents/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -46,6 +46,8 @@ The plugin uses one camera username and password for every camera.
 The [full guide](https://highsteads.github.io/DahuaEvents/) goes through each step, explains what to switch on in the camera, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.26.3** — Two fixes from the audit of 1.26.2. Saving the camera dialog without changing anything no longer moves a device you had given its own address or channel. A device whose check could not tell is now asked again once each time the camera's connection comes back after a drop, and not at all while one connection simply stays up.
 
 **v1.26.2** — The second round of fixes from the same review, and it carries 1.26.1, which was never released on its own. A device whose check could not tell is asked again once per connection, not every five minutes. A camera that keeps dropping is one outage, not a warning per drop. **Test All Cameras** asks each device its own question, so working doorbells and tripwires are no longer reported as unsupported, and **Probe a Camera...** reports every detection and runs in the background. None of the menu checks sends a blank login. The camera dialog ticks the detections a camera already has, and passes a new address, channel or hold to its devices. A hold that is not a whole number is refused, and **Detections today** no longer shows yesterday's count after a restart.
 

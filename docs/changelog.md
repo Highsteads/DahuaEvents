@@ -7,6 +7,14 @@ nav_order: 10
 
 The newest version is at the top.
 
+## 1.26.3 — 7 December 2026
+
+Two fixes from the check made on 1.26.2.
+
+**Saving the camera dialog unchanged leaves each device's own address and channel alone.** 1.26.2 passed the dialog's address and channel to every device of the camera whenever a device's own value differed. If you had changed one device in its own settings, saving the camera dialog without touching anything moved the others to the first device's values. Now the address and channel are passed on only when you change them in the dialog, as the hold already was.
+
+**A device whose check could not tell is asked again once per connection, as the notes said.** In 1.26.2 it was asked once each time the plugin started a camera's connection worker, so after the stream dropped and came back it was never asked again until a restart. Now each drop lets the next connection ask once more. The five-minute "still connected" messages of one connection still never ask again.
+
 ## 1.26.2 — 7 December 2026
 
 The second round of fixes from the same review. It also carries everything listed under 1.26.1, which was held back for one fault and never released on its own.
