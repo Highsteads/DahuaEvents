@@ -209,7 +209,7 @@ def _status(p, status, detail=""):
 
 
 def test_a_refused_login_shows_on_the_device_in_red():
-    dev = FakeDevice(1, "Drive Person")
+    dev = FakeDevice(1, "Gate Person")
     p = _plugin_with(dev)
     _status(p, dahua_worker.LOGIN_REFUSED, "the camera refused the username or password")
     assert dev.states["streamState"] == "loginRefused"
@@ -217,7 +217,7 @@ def test_a_refused_login_shows_on_the_device_in_red():
 
 
 def test_connecting_again_clears_the_refusal_from_the_device():
-    dev = FakeDevice(1, "Drive Person")
+    dev = FakeDevice(1, "Gate Person")
     p = _plugin_with(dev)
     _status(p, dahua_worker.LOGIN_REFUSED, "x")
     _status(p, dahua_worker.CONNECTED)
@@ -228,7 +228,7 @@ def test_connecting_again_clears_the_refusal_from_the_device():
 def test_a_failed_probe_does_not_paint_over_the_refusal():
     """The probe cannot tell a refused login from a camera that is away (fetch
     returns None for both), so it must not replace what the stream knows."""
-    dev = FakeDevice(1, "Drive Person")
+    dev = FakeDevice(1, "Gate Person")
     p = _plugin_with(dev)
     _status(p, dahua_worker.LOGIN_REFUSED, "x")
     dahua_probe.record_login(ADDRESS, p.cam_user, p.cam_pass, accepted=False)
@@ -239,7 +239,7 @@ def test_a_failed_probe_does_not_paint_over_the_refusal():
 
 
 def test_a_device_that_is_on_starts_its_hold_when_the_login_is_refused():
-    dev = FakeDevice(1, "Drive Person")
+    dev = FakeDevice(1, "Gate Person")
     p = _plugin_with(dev)
     timer = plugin_module.HoldTimer(20, 600)
     p._timers[dev.id] = timer
@@ -251,7 +251,7 @@ def test_a_device_that_is_on_starts_its_hold_when_the_login_is_refused():
 def test_a_check_that_hears_the_refusal_first_shows_it_on_the_device():
     """At a plugin start a device's own check usually hears the refusal before
     the stream's status reaches the device."""
-    dev = FakeDevice(1, "Drive Person")
+    dev = FakeDevice(1, "Gate Person")
     p = _plugin_with(dev)
     dahua_probe.record_login(ADDRESS, p.cam_user, p.cam_pass, accepted=False)
     p._verdict_for = lambda a, k: (dahua_probe.UNREACHABLE, dahua_probe.REFUSED_REASON)
@@ -261,7 +261,7 @@ def test_a_check_that_hears_the_refusal_first_shows_it_on_the_device():
 
 
 def test_an_unreachable_camera_still_says_reconnecting():
-    dev = FakeDevice(1, "Drive Person")
+    dev = FakeDevice(1, "Gate Person")
     p = _plugin_with(dev)
     p._verdict_for = lambda a, k: (dahua_probe.UNREACHABLE, "no answer on port 80")
     p._settle_device(dev.id, ADDRESS, "person")
@@ -335,8 +335,8 @@ def test_an_accepted_login_ends_the_refusal():
 
 
 def test_the_address_is_matched_whatever_its_case_or_spaces():
-    dahua_probe.record_login(" Cam-Drive.local ", USER, PASSWORD, accepted=False)
-    assert dahua_probe.login_refused_for("cam-drive.local", USER, PASSWORD) > 0
+    dahua_probe.record_login(" Cam-Gate.local ", USER, PASSWORD, accepted=False)
+    assert dahua_probe.login_refused_for("cam-gate.local", USER, PASSWORD) > 0
 
 
 def test_the_login_memory_holds_no_password_or_username():

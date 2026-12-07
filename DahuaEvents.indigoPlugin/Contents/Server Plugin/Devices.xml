@@ -9,8 +9,8 @@
      overriden (ignoring)" once per device at every startup. -->
 <Devices>
 
-    <!-- One dialog per CAMERA creates the Person and Vehicle pair, so the two can
-         never be half-configured or inconsistently named. Note that once a
+    <!-- One dialog per CAMERA creates a sensor for each detection ticked, so they
+         can never be half-configured or inconsistently named. Note that once a
          DeviceFactory exists the sub-devices are no longer individually creatable
          from Indigo's New Device dialog — that is by design here. -->
     <DeviceFactory>
@@ -18,11 +18,11 @@
         <ButtonTitle>Close</ButtonTitle>
         <ConfigUI>
             <Field id="factoryLabel" type="label">
-                <Label>Adds a camera and creates two sensors for it — one for people, one for vehicles. The camera does the recognition itself; nothing is analysed on this machine.</Label>
+                <Label>Adds a camera and creates one sensor for each detection you tick below. The camera does the recognition itself; nothing is analysed on this machine. Opened again for a camera, it shows that camera's detections, and a change of address, channel or hold here is passed on to its devices.</Label>
             </Field>
             <Field id="cameraName" type="textfield">
                 <Label>Camera name:</Label>
-                <Description>Devices become "&lt;name&gt; Person" and "&lt;name&gt; Vehicle"</Description>
+                <Description>Devices become "&lt;name&gt; Person", "&lt;name&gt; Vehicle" and so on</Description>
             </Field>
             <Field id="address" type="textfield">
                 <Label>Camera address:</Label>

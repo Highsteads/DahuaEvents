@@ -77,7 +77,7 @@ def test_a_device_with_no_channel_keeps_its_old_route_key():
 # ------------------------------------------------------------ routing
 
 def test_each_channel_reaches_only_its_own_device():
-    ch1, ch3 = _device(1, "Drive Person", channel="1"), _device(2, "Garden Person", channel="3")
+    ch1, ch3 = _device(1, "Gate Person", channel="1"), _device(2, "Garden Person", channel="3")
     p = _plugin_with(ch1, ch3)
     _event(p, "Start", 2)                           # index 2 = channel 3
     assert ch3.states["onOffState"] is True
@@ -85,14 +85,14 @@ def test_each_channel_reaches_only_its_own_device():
 
 
 def test_a_channel_with_no_device_is_ignored():
-    ch1 = _device(1, "Drive Person", channel="1")
+    ch1 = _device(1, "Gate Person", channel="1")
     p = _plugin_with(ch1)
     _event(p, "Start", 1)                           # channel 2: nobody listening
     assert ch1.states["onOffState"] is False
 
 
 def test_a_stop_on_another_channel_does_not_touch_this_device():
-    ch1, ch2 = _device(1, "Drive Person", channel="1"), _device(2, "Garden Person", channel="2")
+    ch1, ch2 = _device(1, "Gate Person", channel="1"), _device(2, "Garden Person", channel="2")
     p = _plugin_with(ch1, ch2)
     _event(p, "Start", 0)
     _event(p, "Stop", 1, now=1001.0)
@@ -100,7 +100,7 @@ def test_a_stop_on_another_channel_does_not_touch_this_device():
 
 
 def test_an_ordinary_camera_is_unchanged():
-    cam = _device(1, "Drive Person")                # no channel
+    cam = _device(1, "Gate Person")                # no channel
     p = _plugin_with(cam)
     _event(p, "Start", 0)
     assert cam.states["onOffState"] is True
@@ -120,8 +120,8 @@ def test_a_device_for_every_channel_stays_on_until_all_have_stopped():
 
 
 def test_the_events_reach_the_right_class_on_a_channel():
-    person = _device(1, "Drive Person", channel="2")
-    vehicle = _device(2, "Drive Vehicle", klass="vehicle", channel="2")
+    person = _device(1, "Gate Person", channel="2")
+    vehicle = _device(2, "Gate Vehicle", klass="vehicle", channel="2")
     p = _plugin_with(person, vehicle)
     _event(p, "Start", 1, code="SmartMotionVehicle")
     assert vehicle.states["onOffState"] is True
@@ -131,10 +131,10 @@ def test_the_events_reach_the_right_class_on_a_channel():
 # ------------------------------------------------------------ duplicates
 
 def test_a_second_device_for_the_same_channel_is_refused():
-    a, b = _device(1, "Drive Person", channel="2"), _device(2, "Drive copy", channel="2")
+    a, b = _device(1, "Gate Person", channel="2"), _device(2, "Gate copy", channel="2")
     p = _plugin_with(a, b)
     assert 2 not in p._timers
-    assert "Drive Person" in b.errorState
+    assert "Gate Person" in b.errorState
 
 
 def test_a_channel_device_beside_an_every_channel_device_is_refused():
@@ -144,20 +144,20 @@ def test_a_channel_device_beside_an_every_channel_device_is_refused():
 
 
 def test_two_different_channels_may_share_a_class():
-    a, b = _device(1, "Drive Person", channel="1"), _device(2, "Garden Person", channel="2")
+    a, b = _device(1, "Gate Person", channel="1"), _device(2, "Garden Person", channel="2")
     p = _plugin_with(a, b)
     assert {1, 2} <= set(p._timers)
 
 
 def test_an_invalid_channel_puts_the_device_in_error():
-    bad = _device(1, "Drive Person", channel="nine")
+    bad = _device(1, "Gate Person", channel="nine")
     p = _plugin_with(bad)
     assert 1 not in p._timers
     assert "channel" in bad.errorState
 
 
 def test_stopping_a_channel_device_removes_only_its_own_route():
-    a, b = _device(1, "Drive Person", channel="1"), _device(2, "Garden Person", channel="2")
+    a, b = _device(1, "Gate Person", channel="1"), _device(2, "Garden Person", channel="2")
     p = _plugin_with(a, b)
     p._stop_worker = lambda address: pytest.fail("stopped the stream the other device needs")
     p.deviceStopComm(a)
@@ -176,12 +176,12 @@ def test_the_dialog_refuses_a_bad_or_overlapping_channel():
 
 
 def test_changing_the_channel_restarts_the_device():
-    old, new = _device(1, "Drive Person", channel="1"), _device(1, "Drive Person", channel="2")
+    old, new = _device(1, "Gate Person", channel="1"), _device(1, "Gate Person", channel="2")
     assert plugin_module.Plugin.didDeviceCommPropertyChange(old, new)
 
 
 def test_the_worker_asks_for_each_class_once_whatever_the_channels():
-    a = _device(1, "Drive Person", channel="1")
+    a = _device(1, "Gate Person", channel="1")
     b = _device(2, "Garden Vehicle", klass="vehicle", channel="2")
     p = _plugin_with(a, b)
     assert p._codes_for_camera(NVR) == {"SmartMotionHuman", "SmartMotionVehicle"}

@@ -5,7 +5,7 @@
 #              does not re-read Devices.xml for it. A streamState option added in
 #              a later release (noRule 1.20, loginRefused 1.22) was therefore
 #              refused with "invalid enumeration value" on older devices: on
-#              01-12-2026 the Drive camera's two devices could not show
+#              01-12-2026 one camera's two devices could not show
 #              loginRefused. deviceStartComm must ask Indigo for the list again
 #              before it writes any state.
 # Author:      CliveS & Claude Opus 5.5
@@ -27,7 +27,7 @@ def _start(dev):
 
 
 def _device():
-    dev = FakeDevice(7, "Drive Person", address="192.168.1.68")
+    dev = FakeDevice(7, "Gate Person", address="192.168.1.68")
     dev.pluginProps["SupportsOnState"] = True
     return dev
 

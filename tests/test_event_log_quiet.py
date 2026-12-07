@@ -154,7 +154,7 @@ import plugin as plugin_module
 
 
 class FakeDevice:
-    def __init__(self, name="Drive Person", dev_id=1):
+    def __init__(self, name="Gate Person", dev_id=1):
         self.id = dev_id               # every Indigo device has one; _write_on_off keys on it
         self.name = name
         self.states = {}
@@ -216,7 +216,7 @@ class TestDetectionNarration(unittest.TestCase):
         p._write_on_off(dev, True)
         p._write_on_off(dev, False)
         self.assertEqual(p.plugin_file.messages,
-                         ["Drive Person: DETECTED", "Drive Person: clear"],
+                         ["Gate Person: DETECTED", "Gate Person: clear"],
                          "quiet must mean 'not in the shared log', never 'not recorded'")
 
     def test_detections_reach_the_event_log_when_the_user_opts_in(self):
@@ -225,7 +225,7 @@ class TestDetectionNarration(unittest.TestCase):
         p._write_on_off(dev, True)
         p._write_on_off(dev, False)
         self.assertEqual(p.event_log.messages,
-                         ["Drive Person: DETECTED", "Drive Person: clear"])
+                         ["Gate Person: DETECTED", "Gate Person: clear"])
 
     def test_the_wording_is_the_same_whichever_way_the_switch_is_set(self):
         """Otherwise the plugin's own log reads differently depending on a setting

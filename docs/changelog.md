@@ -7,7 +7,25 @@ nav_order: 10
 
 The newest version is at the top.
 
+## 1.26.2 — 7 December 2026
+
+The second round of fixes from the same review. It also carries everything listed under 1.26.1, which was held back for one fault and never released on its own.
+
+**A device whose check could not tell is asked again once, not every five minutes.** 1.26.1 checked such a device again when the camera's connection came up, which was right, but it did so again every time the plugin marked the connection as heard from, every five minutes. A device whose check kept failing while the camera was otherwise connected wrote an error to the Event Log every five minutes and flipped between **Connected** and **Reconnecting**. Now it is asked again once each time the plugin opens a new connection to the camera, and otherwise left alone until you choose **Send Status Request**.
+
+**A camera that keeps dropping is one outage.** A camera that connected and dropped again straight away wrote a warning and a "back" line every time. Now the outage only ends once the connection has stayed up and carried data for 20 seconds, so it is one warning, the hourly reminder and one line when it is really back. A camera that takes the connection and then sends nothing also waits longer between tries, as any failing camera does, rather than being asked every 21 seconds.
+
+**Test All Cameras asks each device its own question.** It used to ask every camera only about people and vehicles on its first channel, so a working doorbell or tripwire was reported as **[UNSUPPORTED]**. Now each device is checked the way the plugin checks it at start, with one line per device, and each camera is asked for its firmware once, and only if it answered. **Probe a Camera...** now reports every kind of detection, runs in the background so the menu cannot time out, and skips the firmware question for a camera that did not answer.
+
+**No blank login from the menu either.** **Test All Cameras**, **Probe a Camera...** and **Check This Camera** now say plainly that the username or password is missing, rather than asking a camera with an empty login.
+
+**The camera dialog shows what the camera already has.** Opened again for a camera, it now ticks that camera's own detections and shows its hold. Before, People and Vehicles were always ticked, so reopening a doorbell's dialog and closing it could make Person and Vehicle devices nobody wanted. A new address, channel or hold typed there now reaches the camera's existing devices, where it used to be quietly ignored. Unticking a detection still keeps its device, and the Event Log now says so.
+
+**Smaller fixes.** A hold override that is not a whole number of seconds is refused when you save, in both the camera dialog and a device's own settings, rather than being replaced by the plugin's hold with a warning at every start. **Detections today** is set back to 0 when a device starts on a later day than its last detection, so a plugin that was stopped over midnight no longer shows yesterday's count all day. Replacing or stopping a camera's connection no longer holds up Indigo while it closes, and a connection can no longer be left open for a camera whose last device has just stopped. A letter split across two pieces of the camera's message is no longer garbled.
+
 ## 1.26.1 — 7 December 2026
+
+Held back for one fault and never released on its own: 1.26.2 carries all of it.
 
 A round of fixes from a full review of the plugin, most of them about what happens when a camera drops out or something odd comes back from it.
 

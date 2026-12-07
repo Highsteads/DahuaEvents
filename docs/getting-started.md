@@ -48,4 +48,4 @@ Within a few seconds each new device shows **Connected** as its stream state. If
 
 Now walk in front of the camera. The **Person** device should switch on, and switch off again about 20 seconds after the camera stops seeing you.
 
-If you want to check a camera before adding it, or after a firmware update, **Plugins → DahuaEvents → Probe a Camera...** asks it about people and vehicles without creating anything. The [plugin menu](plugin-menu.md) page explains it.
+If you want to check a camera before adding it, or after a firmware update, **Plugins → DahuaEvents → Probe a Camera...** asks it what it can detect without creating anything. The [plugin menu](plugin-menu.md) page explains it.

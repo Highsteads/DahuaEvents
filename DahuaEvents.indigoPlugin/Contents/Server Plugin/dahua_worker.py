@@ -12,9 +12,20 @@
 #              stop is immediate rather than up to a minute late. A camera that fails
 #              the capability check halts rather than retrying for ever — quiet, back
 #              off, then stop.
-# Author:      CliveS & Claude Sonnet 5
+# Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.4
+# Version:     1.5
+#
+# v1.5 (07-12-2026, DahuaEvents 1.26.2):
+# - A stream counts as healthy only when the camera kept sending data for
+#   HEALTHY_RUN seconds after it connected. Time connected was enough before, so
+#   a camera that took the connection and then sent nothing was dropped after
+#   READ_TIMEOUT, judged healthy, and asked again about every 21 seconds.
+# - Once a stream has been healthy, CONNECTED is said a second time, once. The
+#   plugin closes an outage on that, so a camera that keeps connecting and
+#   dropping is one outage, not a warning and an info line per drop.
+# - The stream is decoded with one incremental UTF-8 decoder, so a character
+#   split across two reads is no longer garbled.
 #
 # v1.4 (07-12-2026, DahuaEvents 1.26.1):
 # - The reconnect wait starts again from one second after a stream that was
@@ -65,6 +76,7 @@
 # 03-Sep-2026, Perceptive Automation project root. Fixed at the source rather
 # than relying on the watchdog knowing to be lenient with this plugin.
 
+import codecs
 import random
 import select
 import socket
@@ -117,10 +129,13 @@ READ_TIMEOUT  = 20
 # empty, and plugin.py only logs when detail is truthy).
 STATUS_REAFFIRM = 300
 
-# A stream that stayed connected at least this long counts as having been
-# healthy, so its drop starts the reconnect wait again from BACKOFF_START. Long
-# enough that a camera which accepts the connection and then drops it at once
-# still backs off, rather than being asked every second.
+# A stream that went on carrying data (heartbeats count) for at least this long
+# after it connected counts as having been healthy, so its drop starts the
+# reconnect wait again from BACKOFF_START. Long enough that a camera which
+# accepts the connection and then drops it, or sends nothing at all, still backs
+# off rather than being asked every few seconds. Measured from the connect to the
+# LAST data, not to the drop (1.26.2): a silent stream lasts READ_TIMEOUT before
+# it is dropped, so time connected alone made every silent stream look healthy.
 HEALTHY_RUN   = READ_TIMEOUT
 
 # How long we ever sit inside select() before looking at the stop flag again. This
@@ -183,6 +198,7 @@ class CameraWorker(threading.Thread):
         self._status_cb = status_cb
         self._response  = None
         self._connected_at = None       # monotonic time the current stream opened
+        self._last_data_at = None       # monotonic time it last carried data
         self.events_seen = 0
         # The last status this worker reported. Read by the plugin to decide
         # whether a dead worker should be replaced: one that halted as
@@ -228,7 +244,11 @@ class CameraWorker(threading.Thread):
         stays open but stops being useful.
         """
         parser = StreamParser()
+        # One decoder for the whole stream, so a character split across two reads
+        # is put back together rather than turned into two question marks (1.26.2).
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._connected_at = None
+        self._last_data_at = None
         self._response = self._open()
         if self._stop.is_set():
             # Told to stop while the connection was opening, perhaps because new
@@ -242,8 +262,17 @@ class CameraWorker(threading.Thread):
         self._set_status(CONNECTED)
         last_data = time.monotonic()
         last_reaffirm = last_data
+        said_healthy = False
 
         while not self._stop.is_set():
+            if not said_healthy and self._was_healthy():
+                # Said once per stream, as soon as it has carried data for
+                # HEALTHY_RUN. The plugin ends an outage on this second CONNECTED,
+                # not the first, so a camera that keeps connecting and dropping
+                # stays one outage (1.26.2).
+                said_healthy = True
+                last_reaffirm = time.monotonic()
+                self._set_status(CONNECTED)
             if self._buffered():
                 readable = True        # already read off the socket: select() cannot see it
             else:
@@ -265,7 +294,8 @@ class CameraWorker(threading.Thread):
             if not chunk:
                 raise OSError("camera closed the stream")
             last_data = time.monotonic()
-            for event in parser.feed(chunk.decode("utf-8", errors="replace")):
+            self._last_data_at = last_data
+            for event in parser.feed(decoder.decode(chunk)):
                 self.events_seen += 1
                 self._queue.put((self.address, event))
 
@@ -351,10 +381,12 @@ class CameraWorker(threading.Thread):
         self._set_status(STOPPED)
 
     def _was_healthy(self):
-        """True when the stream that just ended had connected and stayed up for
-        at least HEALTHY_RUN seconds."""
+        """True when the current or last stream connected and then went on
+        carrying data for at least HEALTHY_RUN seconds. A stream that sent
+        nothing after the connect is never healthy, however long it stayed open."""
         return (self._connected_at is not None
-                and time.monotonic() - self._connected_at >= HEALTHY_RUN)
+                and self._last_data_at is not None
+                and self._last_data_at - self._connected_at >= HEALTHY_RUN)
 
     @staticmethod
     def _jittered(backoff):

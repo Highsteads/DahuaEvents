@@ -6,7 +6,7 @@
         <CallbackMethod>probeCamera</CallbackMethod>
         <ConfigUI>
             <Field id="introLabel" type="label">
-                <Label>Ask one camera whether it can emit human and vehicle detections. Works without adding a device, so it is the quickest way to check a camera after a swap or a firmware update.</Label>
+                <Label>Ask one camera which detections it can report: people, vehicles, tripwire, intrusion and a doorbell button. Works without adding a device, so it is the quickest way to check a camera after a swap or a firmware update. The answer goes to the Event Log.</Label>
             </Field>
             <Field id="address" type="textfield">
                 <Label>Camera address:</Label>

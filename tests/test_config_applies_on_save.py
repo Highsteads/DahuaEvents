@@ -114,15 +114,15 @@ class _Harness(unittest.TestCase):
 class TestHoldAppliesOnSave(_Harness):
 
     def test_a_new_hold_reaches_every_running_device(self):
-        a = FakeDevice(1, "Drive Person")
-        b = FakeDevice(2, "Drive Vehicle", klass="vehicle")
+        a = FakeDevice(1, "Gate Person")
+        b = FakeDevice(2, "Gate Vehicle", klass="vehicle")
         self._start(a, b)
         self.p.closedPrefsConfigUi(_saved(holdSeconds="45"), False)
         self.assertEqual(self.p._timers[1].hold_seconds, 45)
         self.assertEqual(self.p._timers[2].hold_seconds, 45)
 
     def test_a_device_with_its_own_override_keeps_it(self):
-        own = FakeDevice(1, "Drive Person", override="5")
+        own = FakeDevice(1, "Gate Person", override="5")
         plain = FakeDevice(2, "Garden Person", address="192.168.1.202")
         self._start(own, plain)
         self.p.closedPrefsConfigUi(_saved(holdSeconds="60"), False)
@@ -131,7 +131,7 @@ class TestHoldAppliesOnSave(_Harness):
 
     def test_the_new_hold_decides_when_the_device_switches_off(self):
         """The behaviour a user sees, not just the attribute."""
-        dev = FakeDevice(1, "Drive Person")
+        dev = FakeDevice(1, "Gate Person")
         self._start(dev)
         self.p.closedPrefsConfigUi(_saved(holdSeconds="5"), False)
         timer = self.p._timers[1]
@@ -140,7 +140,7 @@ class TestHoldAppliesOnSave(_Harness):
         self.assertTrue(timer.tick(106.0), "still on the old 20s hold after saving 5s")
 
     def test_cancel_changes_nothing(self):
-        dev = FakeDevice(1, "Drive Person")
+        dev = FakeDevice(1, "Gate Person")
         self._start(dev)
         self.p.closedPrefsConfigUi(_saved(holdSeconds="45"), True)
         self.assertEqual(self.p._timers[1].hold_seconds, 20)
@@ -155,25 +155,25 @@ class TestDeviceOverrideAppliesOnSave(_Harness):
         self.p.closedDeviceConfigUi(values, cancelled, "dahuaDetection", dev_id)
 
     def test_a_new_override_reaches_the_running_device(self):
-        dev = FakeDevice(1, "Drive Person")
+        dev = FakeDevice(1, "Gate Person")
         self._start(dev)
         self._save_device(1, "7")
         self.assertEqual(self.p._timers[1].hold_seconds, 7)
 
     def test_clearing_the_override_returns_to_the_plugin_hold(self):
-        dev = FakeDevice(1, "Drive Person", override="7")
+        dev = FakeDevice(1, "Gate Person", override="7")
         self._start(dev)
         self._save_device(1, "")
         self.assertEqual(self.p._timers[1].hold_seconds, 20)
 
     def test_a_non_number_falls_back_to_the_plugin_hold(self):
-        dev = FakeDevice(1, "Drive Person", override="7")
+        dev = FakeDevice(1, "Gate Person", override="7")
         self._start(dev)
         self._save_device(1, "soon")
         self.assertEqual(self.p._timers[1].hold_seconds, 20)
 
     def test_cancel_changes_nothing(self):
-        dev = FakeDevice(1, "Drive Person")
+        dev = FakeDevice(1, "Gate Person")
         self._start(dev)
         self._save_device(1, "7", cancelled=True)
         self.assertEqual(self.p._timers[1].hold_seconds, 20)
@@ -186,7 +186,7 @@ class TestDeviceOverrideAppliesOnSave(_Harness):
 class TestCredentialsApplyOnSave(_Harness):
 
     def test_a_new_password_restarts_every_camera_with_it(self):
-        a = FakeDevice(1, "Drive Person", address="192.168.1.201")
+        a = FakeDevice(1, "Gate Person", address="192.168.1.201")
         b = FakeDevice(2, "Garden Person", address="192.168.1.202")
         self._start(a, b)
         first = list(FakeWorker.made)
@@ -201,16 +201,16 @@ class TestCredentialsApplyOnSave(_Harness):
             self.assertTrue(worker.is_alive())
 
     def test_each_device_is_checked_again_with_the_new_login(self):
-        a = FakeDevice(1, "Drive Person")
-        b = FakeDevice(2, "Drive Vehicle", klass="vehicle")
+        a = FakeDevice(1, "Gate Person")
+        b = FakeDevice(2, "Gate Vehicle", klass="vehicle")
         self._start(a, b)
         self.p.closedPrefsConfigUi(_saved(dahuaUser="admin"), False)
         self._wait_for_settles()
         self.assertEqual(sorted(self.settled), [1, 2])
 
     def test_the_restarted_worker_still_asks_for_every_device_code(self):
-        a = FakeDevice(1, "Drive Person")
-        b = FakeDevice(2, "Drive Vehicle", klass="vehicle")
+        a = FakeDevice(1, "Gate Person")
+        b = FakeDevice(2, "Gate Vehicle", klass="vehicle")
         self._start(a, b)
         self.p.closedPrefsConfigUi(_saved(dahuaPass="new-pass"), False)
         self._wait_for_settles()
@@ -218,7 +218,7 @@ class TestCredentialsApplyOnSave(_Harness):
                          {"SmartMotionHuman", "SmartMotionVehicle"})
 
     def test_saving_without_a_credential_change_leaves_the_streams_alone(self):
-        dev = FakeDevice(1, "Drive Person")
+        dev = FakeDevice(1, "Gate Person")
         self._start(dev)
         before = self.p._workers["192.168.1.201"]
         self.p.closedPrefsConfigUi(_saved(holdSeconds="30"), False)

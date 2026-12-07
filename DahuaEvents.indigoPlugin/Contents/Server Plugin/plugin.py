@@ -71,13 +71,23 @@
 #              started alone; one failed write costs one item; an old check
 #              cannot overwrite a newer one; and a device stopped mid-detection
 #              is switched off.
-# Version:     1.26.1
+#              1.26.2 (07-12-2026) fixes batch DH2 of the same review, and
+#              carries 1.26.1, which was held back and never released: a
+#              "could not tell" device is checked again once per camera
+#              connection, not every five minutes; a camera that connects and
+#              sends nothing, or keeps dropping, backs off and stays one outage;
+#              a replaced stream is not waited for; Test Connection and Probe a
+#              Camera ask each device's own question, in the background, and
+#              refuse to run with no username or password; the camera dialog
+#              ticks the detections a camera already has and passes a changed
+#              address, channel or hold to its devices; a bad hold override is
+#              refused; and yesterday's count is cleared at start.
+# Version:     1.26.2
 try:
     import indigo
 except ImportError:
     pass
 
-import logging
 import os as _os
 import queue
 import sys as _sys
@@ -119,7 +129,7 @@ except ImportError:
 # ============================================================
 
 PLUGIN_ID      = "com.clives.indigoplugin.dahuaevents"
-PLUGIN_VERSION = "1.26.1"
+PLUGIN_VERSION = "1.26.2"
 
 DEFAULT_HOLD_SECONDS = 20
 
@@ -131,7 +141,7 @@ DEFAULT_HOLD_SECONDS = 20
 DEFAULT_MAX_DETECTION_MINUTES = 10
 MAX_DETECTION_MINUTES_LIMIT   = 1440        # a day; anything longer is a typo
 
-# Whether the per-detection narration ("Drive Person: DETECTED" / "clear") is
+# Whether the per-detection narration ("Gate Person: DETECTED" / "clear") is
 # echoed to Indigo's SHARED event log. Default OFF, and deliberately so.
 #
 # The event log is the whole estate's dashboard and every plugin writes to it. Two
@@ -201,36 +211,22 @@ DOWN_REMINDER = 3600
 # Shown on a device while the plugin has no camera username or password.
 NO_CREDENTIALS = "no camera username or password set"
 
+# Said by Test Connection, Probe a Camera and the camera dialog's check button
+# when there is no username or password, instead of asking a camera with a
+# blank login, which it refuses and which may count towards locking the account.
+NO_CREDENTIALS_ADVICE = ("Fill in the camera username and password under Configure, "
+                         "or set DAHUA_USER and DAHUA_PASS in IndigoSecrets.py")
+
+HOLD_OVERRIDE_ERROR = ("Enter a whole number of seconds, 0 or more, or leave it blank "
+                       "to use the plugin default.")
+
 
 # ============================================================
 # Helpers
 # ============================================================
 
-_LOG_LEVELS = {
-    "DEBUG":    logging.DEBUG,
-    "INFO":     logging.INFO,
-    "WARNING":  logging.WARNING,
-    "ERROR":    logging.ERROR,
-    "CRITICAL": logging.CRITICAL,
-}
-
-
-def _lvl(level):
-    """Map a level NAME to a Python logging int.
-
-    indigo.server.log(level=...) wants an int; a STRING is silently ignored and the
-    line logs as plain Info. Kept for the banner path only — everything else in this
-    plugin logs through self.logger.
-    """
-    if isinstance(level, int):
-        return level
-    return _LOG_LEVELS.get(str(level).upper(), logging.INFO)
-
-
-def log(message, level="INFO"):
-    indigo.server.log(f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {message}",
-                      level=_lvl(level))
-
+# Everything in this plugin logs through self.logger. The module-level log() and
+# _lvl() helpers of the house template were removed in 1.26.2: nothing called them.
 
 # An NVR numbers its channels from 1 in its own screens; the event stream and the
 # camera's settings count from 0 (index=0 is the first channel). The device's
@@ -332,8 +328,11 @@ class Plugin(indigo.PluginBase):
         # dicts takes a copy (list(...)) first, a settle drops its answer when the
         # device has moved on (_settle_gen), statuses from a replaced worker are
         # dropped (_worker_gen), and _worker_lock keeps two threads from starting
-        # workers for one camera at once. _events and _statuses are the
-        # thread-safe hand-off from the workers.
+        # workers for one camera at once, and from starting one for a camera whose
+        # last device has just stopped (1.26.2). _settle_lock guards _settle_gen,
+        # _unsettled and _rechecked, which all three kinds of thread change
+        # (1.26.2). _events and _statuses are the thread-safe hand-off from the
+        # workers.
         self._events   = queue.Queue()       # (address, Event) from the workers
         self._statuses = queue.Queue()       # (address, status, detail, worker gen)
         self._workers  = {}                  # address -> CameraWorker
@@ -350,8 +349,12 @@ class Plugin(indigo.PluginBase):
         self._worker_serial = 0
         self._worker_gen = {}                # address -> generation of its current worker
         self._revived_at = {}                # address -> monotonic time of the last revive
+        self._settle_lock = threading.RLock()
         self._settle_gen = {}                # device id -> generation of its latest settle
         self._unsettled  = {}                # address -> device ids last judged UNREACHABLE
+        self._rechecked  = {}                # device id -> worker generation under which its
+                                              # "could not tell" was last asked again
+        self._stopping   = []                # workers told to stop, joined at shutdown
         self._down       = {}                # address -> stream outage record (warnings)
         self._written    = {}                # device id -> onOffState last written
         self._write_failures = set()         # device ids whose hold write keeps failing
@@ -474,6 +477,11 @@ class Plugin(indigo.PluginBase):
             self._workers.clear()
             self._stops.clear()
             self._worker_gen.clear()
+            # Workers already told to stop by _stop_worker, which no longer waits
+            # for them one camera at a time (1.26.2): Indigo runs deviceStopComm
+            # for every device before shutdown(), so most of them are here.
+            workers += [w for w in self._stopping if w not in workers]
+            self._stopping = []
 
         deadline = time.monotonic() + SHUTDOWN_BUDGET
         for worker in workers:
@@ -579,10 +587,13 @@ class Plugin(indigo.PluginBase):
 
     def _bump_settle_gen(self, dev_id):
         """Move this device's settle generation on, so any check still in flight
-        for it drops its answer (1.26.1). Returns the new generation."""
-        gen = self._settle_gen.get(dev_id, 0) + 1
-        self._settle_gen[dev_id] = gen
-        return gen
+        for it drops its answer (1.26.1). Returns the new generation. Under
+        _settle_lock (1.26.2): two threads bumping at once could both hand out
+        the same generation, and then both their checks would count as current."""
+        with self._settle_lock:
+            gen = self._settle_gen.get(dev_id, 0) + 1
+            self._settle_gen[dev_id] = gen
+            return gen
 
     def deviceStartComm(self, dev):
         # Whatever an earlier run of this device settled belongs to that run: a
@@ -590,7 +601,10 @@ class Plugin(indigo.PluginBase):
         # before this start's own check answers (1.26.1).
         self._blocked[dev.id] = None
         self._bump_settle_gen(dev.id)
+        with self._settle_lock:
+            self._rechecked.pop(dev.id, None)   # a new run may be asked again once
         dev = self._refresh_state_list(dev)
+        self._clear_an_old_days_count(dev)
         address = dev.pluginProps.get("address", "").strip()
         klass   = dev.pluginProps.get("detectionClass", "person")
         if not address:
@@ -649,6 +663,20 @@ class Plugin(indigo.PluginBase):
         self.logger.debug(f"deviceStartComm: {dev.name} ({address}, {klass}, "
                           f"channel {channel or 'any'})")
 
+    def _clear_an_old_days_count(self, dev):
+        """Zero Detections today when it belongs to an earlier day (1.26.2).
+
+        The midnight roll (_roll_day_if_needed) only runs while the plugin does,
+        so a plugin that was stopped over midnight started with yesterday's count
+        on every device, and a quiet camera showed it all day."""
+        try:
+            today = datetime.now().strftime("%Y-%m-%d")
+            if (dev.states.get("lastDetectionDay", "") != today
+                    and (dev.states.get("detectionsToday", 0) or 0) != 0):
+                dev.updateStateOnServer("detectionsToday", 0, clearErrorState=False)
+        except Exception:
+            self.logger.exception(f"could not clear yesterday's count on {dev.name}")
+
     def _start_settle(self, dev_id, address, klass, channel=None):
         """Run _settle_device in its own thread. The channel is passed only when
         there is one, so a device for every channel calls it exactly as before.
@@ -668,7 +696,8 @@ class Plugin(indigo.PluginBase):
         is always current."""
         if gen is None:
             return False
-        return self._settle_gen.get(dev_id) != gen or dev_id not in self._timers
+        with self._settle_lock:
+            return self._settle_gen.get(dev_id) != gen or dev_id not in self._timers
 
     def _route_clash(self, address, klass, channel, dev_id):
         """The id of another RUNNING device on this camera that would hear the same
@@ -696,14 +725,16 @@ class Plugin(indigo.PluginBase):
             dev = indigo.devices.get(dev_id)
             if dev is None:
                 return
-            # "Could not tell" is checked again the first time this camera's
-            # stream connects (1.26.1). Without that, a camera that was away at
-            # start showed connected and healthy once the stream came up, even
-            # with SMD off or no rule drawn, and the question was never asked again.
-            if verdict == dahua_probe.UNREACHABLE:
-                self._unsettled.setdefault(address, set()).add(dev_id)
-            else:
-                self._unsettled.get(address, set()).discard(dev_id)
+            # "Could not tell" is checked again when this camera's stream
+            # connects (1.26.1), once per camera connection (1.26.2), see
+            # _resettle_unsettled. Without that, a camera that was away at start
+            # showed connected and healthy once the stream came up, even with
+            # SMD off or no rule drawn, and the question was never asked again.
+            with self._settle_lock:
+                if verdict == dahua_probe.UNREACHABLE:
+                    self._unsettled.setdefault(address, set()).add(dev_id)
+                else:
+                    self._unsettled.get(address, set()).discard(dev_id)
             # BLOCKED means the CAMERA has told us this class cannot fire until
             # something changes there — no rule drawn, switched off, or the
             # firmware doesn't support it. That is a fact about configuration,
@@ -752,8 +783,10 @@ class Plugin(indigo.PluginBase):
         self._blocked.pop(dev.id, None)
         self._written.pop(dev.id, None)
         self._write_failures.discard(dev.id)
-        for pending in list(self._unsettled.values()):
-            pending.discard(dev.id)
+        with self._settle_lock:
+            for pending in list(self._unsettled.values()):
+                pending.discard(dev.id)
+            self._rechecked.pop(dev.id, None)
         if timer is not None and timer.is_on:
             # Stopped mid-detection: nothing will ever switch it off once its timer
             # is gone, so anything reading onOffState would see a detection that is
@@ -762,20 +795,29 @@ class Plugin(indigo.PluginBase):
                 dev.updateStateOnServer("onOffState", False, clearErrorState=False)
             except Exception:
                 self.logger.exception(f"could not switch {dev.name} off as it stopped")
-        if address in self._by_camera:
-            # Only this device's own route. A duplicate that never took the route
-            # must not remove the device that holds it (1.21). Matched on the id
-            # rather than rebuilt from the props, which may have just changed.
-            for key in [k for k, owner in self._by_camera[address].items()
-                        if owner == dev.id and route_class(k) == klass]:
-                del self._by_camera[address][key]
-            # The stream is shared by the pair, so it only stops when the last
-            # device using it goes. Stopping on the first would silently kill the
-            # other half of the camera.
-            if not self._by_camera[address]:
-                del self._by_camera[address]
-                self._stop_worker(address)
-                self._down.pop(address, None)
+        last_device = False
+        # Under _worker_lock (1.26.2), so the drain loop cannot start a new worker
+        # for this camera between its last route going and its worker stopping:
+        # _ensure_worker looks at the routes under the same lock.
+        with self._worker_lock:
+            if address in self._by_camera:
+                # Only this device's own route. A duplicate that never took the
+                # route must not remove the device that holds it (1.21). Matched on
+                # the id rather than rebuilt from the props, which may have just
+                # changed.
+                for key in [k for k, owner in self._by_camera[address].items()
+                            if owner == dev.id and route_class(k) == klass]:
+                    del self._by_camera[address][key]
+                # The stream is shared by the pair, so it only stops when the last
+                # device using it goes. Stopping on the first would silently kill
+                # the other half of the camera.
+                if not self._by_camera[address]:
+                    del self._by_camera[address]
+                    last_device = True
+                    self._stop_worker(address)
+        if last_device:
+            self._down.pop(address, None)
+            with self._settle_lock:
                 self._unsettled.pop(address, None)
         self.logger.debug(f"deviceStopComm: {dev.name}")
 
@@ -834,6 +876,19 @@ class Plugin(indigo.PluginBase):
             self.logger.info(f"{name}: detection hold is now {hold}s")
 
     @staticmethod
+    def _hold_override_ok(raw):
+        """True for a blank hold override or a whole number of seconds, 0 or more.
+        Both dialogs refuse anything else (1.26.2); until then "30s" or "20.5"
+        saved without a word and the device quietly used the plugin default."""
+        text = str(raw if raw is not None else "").strip()
+        if text == "":
+            return True
+        try:
+            return int(text) >= 0
+        except ValueError:
+            return False
+
+    @staticmethod
     def _norm_address(address):
         """An address as compared for duplicates: no spaces, any case."""
         return str(address or "").strip().lower()
@@ -863,6 +918,8 @@ class Plugin(indigo.PluginBase):
         if not channel_ok:
             errors["channel"] = (f"Enter the NVR channel, 1 to {MAX_CHANNEL}, or leave it "
                                  f"blank for a camera.")
+        if not self._hold_override_ok(valuesDict.get("holdOverride", "")):
+            errors["holdOverride"] = HOLD_OVERRIDE_ERROR
         if not address:
             errors["address"] = "Enter the camera's IP address or hostname."
         elif channel_ok:
@@ -905,7 +962,7 @@ class Plugin(indigo.PluginBase):
         (noRule in 1.20, loginRefused in 1.22) is refused with "invalid
         enumeration value" on every device made before it. Seen live on
         01-12-2026: all 13 devices lacked streamState.loginRefused and seven
-        lacked noRule, and the Drive camera's refused login could not be shown.
+        lacked noRule, and one camera's refused login could not be shown.
         It runs before the first state write (1.26). A failure here is logged and
         the device starts anyway: a stale list costs one status, not the device.
         """
@@ -941,13 +998,22 @@ class Plugin(indigo.PluginBase):
         status from a worker that has since been replaced or stopped cannot paint
         the camera's devices (1.26.1). No worker starts without a username and
         password: it would only send the camera a blank login.
+
+        Nor for a camera with no running device (1.26.2). The routes are read
+        under _worker_lock, which deviceStopComm also holds while it removes the
+        camera's last route and stops its worker, so the drain loop replacing a
+        dead worker cannot leave a stream open that nothing will ever stop.
+
+        Returns True when it started a worker.
         """
         if not self._have_credentials():
-            return
+            return False
         with self._worker_lock:
+            if not self._by_camera.get(address):
+                return False
             codes = self._codes_for_camera(address)
             if worker_is_current(self._workers.get(address), codes):
-                return
+                return False
             if address in self._workers:
                 self._stop_worker(address)
             self._worker_serial += 1
@@ -961,24 +1027,31 @@ class Plugin(indigo.PluginBase):
             self._stops[address]   = stop
             self._workers[address] = worker
             worker.start()
+            return True
 
     def _stop_worker(self, address):
-        """Stop one camera's worker.
+        """Signal one camera's worker to stop, and do not wait for it (1.26.2).
 
         Called from deviceStopComm, which Indigo also runs for every device while
-        shutting the plugin down — so this sits on the same critical path as the
-        polite-quit deadline. It is a daemon thread; waiting three seconds for it
-        bought nothing and risked everything.
+        shutting the plugin down, and from _ensure_worker when a second device on
+        a camera needs a new stream. Both run on Indigo's callback thread, and a
+        join of up to two seconds per camera there added up: one at a time at
+        shutdown, and once per extra detection at start-up. The worker is a daemon
+        thread that sees its stop within a second, or as soon as a request in
+        flight returns, and nothing it says after this reaches a device (its
+        generation is gone). It is kept in _stopping, and shutdown() waits for all
+        of them together against one deadline.
         """
         with self._worker_lock:
             stop = self._stops.pop(address, None)
             worker = self._workers.pop(address, None)
             self._worker_gen.pop(address, None)
+            if worker:
+                self._stopping = [w for w in self._stopping if w.is_alive()] + [worker]
         if stop:
             stop.set()
         if worker:
             worker.stop()
-            worker.join(timeout=SHUTDOWN_BUDGET)
 
     # --------------------------------------------------------
     # Sensor actions
@@ -1086,9 +1159,9 @@ class Plugin(indigo.PluginBase):
             if now - self._revived_at.get(address, now - REVIVE_INTERVAL) < REVIVE_INTERVAL:
                 continue
             self._revived_at[address] = now
-            self.logger.warning(f"{address}: the camera's connection worker had stopped "
-                                f"unexpectedly, so a new one has been started")
-            self._ensure_worker(address)
+            if self._ensure_worker(address):
+                self.logger.warning(f"{address}: the camera's connection worker had "
+                                    f"stopped unexpectedly, so a new one has been started")
 
     def _drain_statuses(self):
         statuses, overflowed = drain(self._statuses)
@@ -1166,7 +1239,7 @@ class Plugin(indigo.PluginBase):
                 dev.setErrorStateOnServer("")
         if status == "connected":
             self._stream_is_back(address)
-            self._resettle_unsettled(address)
+            self._resettle_unsettled(address, gen)
         if status == WORKER_RECONNECTING:
             # Every failed try used to be its own warning, about one a minute for
             # as long as a camera was away (1.26.1). Now one warning, an hourly
@@ -1194,11 +1267,12 @@ class Plugin(indigo.PluginBase):
         down = self._down.get(address)
         reason = detail or "the connection failed"
         if down is None:
-            self._down[address] = {"since": now, "warned": now, "tries": 1}
+            self._down[address] = {"since": now, "warned": now, "tries": 1, "up": False}
             self.logger.warning(
                 f"{address}: lost the camera's event stream, because {reason}. Its "
                 f"devices show Reconnecting while the plugin keeps trying.")
             return
+        down["up"] = False               # it connected, then dropped again: same outage
         down["tries"] += 1
         if now - down["warned"] >= DOWN_REMINDER:
             down["warned"] = now
@@ -1208,23 +1282,61 @@ class Plugin(indigo.PluginBase):
                 f"try failed because {reason}.")
 
     def _stream_is_back(self, address):
-        down = self._down.pop(address, None)
-        if down is not None:
-            self.logger.info(f"{address}: the camera's event stream is back after "
-                             f"{how_long(time.monotonic() - down['since'])}.")
+        """End an outage once the stream has stayed up, not at its first connect
+        (1.26.2).
 
-    def _resettle_unsettled(self, address):
-        """Ask again, once, about each device of this camera whose last check
-        could not tell (1.26.1): the stream connecting shows the camera is there
-        now. Bounded: a device is asked again only after a new "could not tell",
-        and the stream says "connected" at most every few minutes."""
-        pending = self._unsettled.pop(address, None)
-        if not pending:
+        The worker says "connected" when a stream opens, and once more when it has
+        carried data for HEALTHY_RUN (and every few minutes after that). An outage
+        ends on the second "connected" with no drop in between. Ending it on the
+        first made a camera that keeps connecting and dropping write a warning and
+        an info line for every drop."""
+        down = self._down.get(address)
+        if down is None:
             return
-        routes = list(self._by_camera.get(address, {}).items())
-        for key, dev_id in routes:
-            if dev_id in pending and dev_id in self._timers:
-                self._start_settle(dev_id, address, route_class(key), route_channel(key))
+        if not down.get("up"):
+            down["up"] = True             # connected: back once it stays up
+            return
+        self._down.pop(address, None)
+        self.logger.info(f"{address}: the camera's event stream is back after "
+                         f"{how_long(time.monotonic() - down['since'])}.")
+
+    def _resettle_unsettled(self, address, gen=None):
+        """Ask again about each device of this camera whose last check could not
+        tell (1.26.1): the stream connecting shows the camera is there now.
+
+        At most once per device per camera worker (1.26.2), `gen` being the
+        generation of the worker whose "connected" this is. The worker says
+        "connected" again every five minutes while its stream is up, and in 1.26.1
+        each of those asked again: a device whose check kept failing while the
+        stream was up was asked every five minutes, logged an error each time and
+        flipped from Connected to Reconnecting. Now a "could not tell" that comes
+        back from the re-check stands until the camera's worker is replaced (a
+        restart, new details, a device needing another detection) or someone
+        sends a status request. A device whose check is still running when the
+        stream first connects is caught by the next "connected" instead."""
+        due = []
+        with self._settle_lock:
+            pending = self._unsettled.get(address)
+            if not pending:
+                return
+            routes = list(self._by_camera.get(address, {}).items())
+            routed = {dev_id for _key, dev_id in routes}
+            pending &= routed                   # devices that have gone are forgotten
+            for key, dev_id in routes:
+                if dev_id not in pending:
+                    continue
+                if dev_id not in self._timers:
+                    pending.discard(dev_id)
+                    continue
+                if dev_id in self._rechecked and self._rechecked[dev_id] == gen:
+                    continue                    # already asked again on this connection
+                pending.discard(dev_id)
+                self._rechecked[dev_id] = gen
+                due.append((dev_id, key))
+            if not pending:
+                self._unsettled.pop(address, None)
+        for dev_id, key in due:
+            self._start_settle(dev_id, address, route_class(key), route_channel(key))
 
     def _drain_events(self):
         """Block briefly so an idle plugin costs nothing, then take what is waiting.
@@ -1415,15 +1527,38 @@ class Plugin(indigo.PluginBase):
     # --------------------------------------------------------
 
     def getDeviceFactoryUiValues(self, devIdList):
+        """Fill the camera dialog from the devices it already holds.
+
+        Since 1.26.2 the detection boxes show the detections the camera already
+        has, and the hold shows the devices' own hold when they share one. Before,
+        the boxes kept their defaults (People and Vehicles ticked), so reopening a
+        doorbell's dialog and closing it again made Person and Vehicle devices
+        nobody asked for, which then sat in error."""
         values, errors = indigo.Dict(), indigo.Dict()
-        for dev_id in devIdList:
-            dev = indigo.devices.get(dev_id)
-            if dev is not None and dev.pluginProps.get("address"):
+        devices = [indigo.devices.get(d) for d in devIdList]
+        devices = [d for d in devices if d is not None]
+        if not devices:
+            return (values, errors)             # a new camera: the dialog's defaults
+        for dev in devices:
+            if dev.pluginProps.get("address"):
                 values["address"] = dev.pluginProps["address"]
                 values["channel"] = dev.pluginProps.get("channel", "")
                 values["cameraName"] = dev.name.rsplit(" ", 1)[0]
                 break
+        classes = {dev.pluginProps.get("detectionClass", "person") for dev in devices}
+        for klass in CLASS_LABELS:
+            values[f"want_{klass}"] = klass in classes
+        values["holdOverride"] = self._shared_hold(devices)
         return (values, errors)
+
+    @staticmethod
+    def _shared_hold(devices):
+        """The hold override every one of these devices has, or "" when they
+        differ (or none is set). What the camera dialog shows, and what it
+        compares the dialog's hold with to tell whether it was changed."""
+        holds = {str(dev.pluginProps.get("holdOverride", "") or "").strip()
+                 for dev in devices}
+        return holds.pop() if len(holds) == 1 else ""
 
     def checkCamera(self, valuesDict, *args):
         """Ask the camera what it can do, and tick the boxes for you.
@@ -1440,6 +1575,13 @@ class Plugin(indigo.PluginBase):
         address = (valuesDict.get("address") or "").strip()
         if not address:
             valuesDict["capabilitySummary"] = "Enter the camera's address first."
+            return valuesDict
+        if not self._have_credentials():
+            # Never ask a camera with a blank login (1.26.2).
+            valuesDict["capabilitySummary"] = ("No camera username or password yet. "
+                                               "Fill them in under Configure first.")
+            self.logger.warning(f"{address} was not checked, because there is no camera "
+                                f"username or password. {NO_CREDENTIALS_ADVICE}.")
             return valuesDict
 
         channel_ok, channel = parse_channel(valuesDict.get("channel", ""))
@@ -1471,10 +1613,17 @@ class Plugin(indigo.PluginBase):
         if not channel_ok:
             errors["channel"] = (f"Enter the NVR channel, 1 to {MAX_CHANNEL}, or leave it "
                                  f"blank for a camera.")
+        if not self._hold_override_ok(valuesDict.get("holdOverride", "")):
+            errors["holdOverride"] = HOLD_OVERRIDE_ERROR
         address = valuesDict.get("address", "").strip()
         if address and "address" not in errors and channel_ok:
             wanted = [k for k in CLASS_LABELS
                       if valuesDict.get(f"want_{k}", k in DEFAULT_CLASSES)]
+            # The camera's existing devices take a changed address and channel too
+            # (1.26.2), ticked or not, so their detections must be free as well.
+            existing = {indigo.devices[d].pluginProps.get("detectionClass", "person")
+                        for d in devIdList if d in indigo.devices}
+            wanted += [k for k in sorted(existing) if k not in wanted]
             taken = [self._route_owner(address, k, exclude_ids=tuple(devIdList),
                                        channel=channel)
                      for k in wanted]
@@ -1502,10 +1651,17 @@ class Plugin(indigo.PluginBase):
         # showing a verdict for the previous camera.
         valuesDict["capabilitySummary"] = ""
 
-        existing = {indigo.devices[d].pluginProps.get("detectionClass")
-                    for d in devIdList if d in indigo.devices}
+        devices = [indigo.devices[d] for d in devIdList if d in indigo.devices]
+        existing = {dev.pluginProps.get("detectionClass") for dev in devices}
         wanted = [k for k in CLASS_LABELS
                   if valuesDict.get(f"want_{k}", k in DEFAULT_CLASSES)]
+        self._apply_group_settings(devices, address, channel_prop, hold)
+        for dev in devices:
+            klass = dev.pluginProps.get("detectionClass")
+            if klass not in wanted:
+                self.logger.info(f"{dev.name} has been kept. Unticking a detection in "
+                                 f"the camera dialog does not delete its device; delete "
+                                 f"it in Indigo if it is not wanted.")
         for klass in wanted:
             label = CLASS_LABELS[klass]
             if klass in existing:
@@ -1525,6 +1681,47 @@ class Plugin(indigo.PluginBase):
             except Exception:
                 self.logger.exception(f"could not create the {label} device for {address}")
 
+    def _apply_group_settings(self, devices, address, channel_prop, hold):
+        """Pass the camera dialog's address, channel and hold to the camera's
+        existing devices (1.26.2).
+
+        The dialog shows these and accepted a change without a word, but only
+        newly made devices ever took it. Now a device whose own value differs is
+        updated. A new address or channel restarts the device, as an edit in its
+        own dialog does. The hold is passed on only when it was changed in the
+        dialog, judged against the hold the devices share (_shared_hold), so a
+        device given its own hold in its own settings keeps it."""
+        if not devices:
+            return
+        shared_hold = self._shared_hold(devices)
+        for dev in devices:
+            try:
+                props = dict(dev.pluginProps)
+                changed = []
+                if address and str(props.get("address", "") or "").strip() != address:
+                    props["address"] = address
+                    changed.append("address")
+                if str(props.get("channel", "") or "").strip() != channel_prop:
+                    props["channel"] = channel_prop
+                    changed.append("channel")
+                if (hold != shared_hold
+                        and str(props.get("holdOverride", "") or "").strip() != hold):
+                    props["holdOverride"] = hold
+                    changed.append("hold")
+                if not changed:
+                    continue
+                dev.replacePluginPropsOnServer(props)
+                timer = self._timers.get(dev.id)
+                if "hold" in changed and timer is not None:
+                    timer.hold_seconds = self._hold_from_override(hold, dev.name)
+                what = (changed[0] if len(changed) == 1
+                        else ", ".join(changed[:-1]) + " and " + changed[-1])
+                self.logger.info(f"{dev.name}: the {what} from the camera dialog "
+                                 f"{'has' if len(changed) == 1 else 'have'} been applied.")
+            except Exception:
+                self.logger.exception(f"could not apply the camera dialog's settings "
+                                      f"to {dev.name}")
+
     # --------------------------------------------------------
     # Probing
     # --------------------------------------------------------
@@ -1539,20 +1736,43 @@ class Plugin(indigo.PluginBase):
             ("Cameras:",     str(len(self._by_camera))),
         ]
 
-    def _probe_and_log(self, address):
-        """Probe one camera and log the verdict. Returns the verdict string.
+    def _probe_address(self, address):
+        """Probe a Camera's work, on its own thread (1.26.2). Asks every question
+        the plugin knows (people, vehicles, tripwire, intrusion, doorbell) through
+        capabilities(), since there is no device to say which one matters, and
+        logs the answers. The firmware is asked for only when the camera answered.
+        Returns the verdicts by class.
 
-        Wraps the WHOLE body, not a fraction of it: in a sweep of seven cameras one
-        unexpected throw must cost that camera and nothing else. probe() already
-        swallows network errors, so anything reaching here is a genuine surprise and
-        is worth a stack trace — but it still must not take the other six with it.
-        """
+        Wraps the whole body: probe calls already swallow network errors, so
+        anything reaching the except is a genuine surprise worth a stack trace."""
         try:
-            verdict, reason = dahua_probe.probe(address, self.cam_user, self.cam_pass)
-            line = dahua_probe.describe(verdict, reason, address)
+            caps = dahua_probe.capabilities(address, self.cam_user, self.cam_pass,
+                                            timeout=dahua_probe.HTTP_TIMEOUT)
+            if all(verdict == dahua_probe.UNREACHABLE for verdict, _ in caps.values()):
+                reason = next(iter(caps.values()))[1]
+                self.logger.error(dahua_probe.describe(dahua_probe.UNREACHABLE, reason,
+                                                       address))
+                return caps
             fw = dahua_probe.firmware(address, self.cam_user, self.cam_pass)
-            if fw:
-                line += f"  (firmware {fw})"
+            where = f"{address} (firmware {fw})" if fw else address
+            self.logger.info(f"{where} reports: {dahua_probe.summarise(caps)}")
+            for klass in CLASS_LABELS:
+                if klass in caps:
+                    self.logger.info(f"{address} {CLASS_LABELS[klass]}: {caps[klass][1]}")
+            return caps
+        except Exception:
+            self.logger.exception(f"probing {address} failed unexpectedly")
+            return {}
+
+    def _probe_device(self, address, name, klass, channel):
+        """Ask one device's own question, as its start-up check does (1.26.2):
+        an IVS rule for a tripwire, the device type for a doorbell, an NVR
+        channel's own settings. Logs one line and returns the verdict. Before,
+        Test Connection asked every address the Smart Motion question on the
+        first channel, and warned "unsupported" about working doorbells."""
+        try:
+            verdict, reason = self._verdict_for(address, klass, channel)
+            line = f"{name}: {dahua_probe.describe(verdict, reason, address)}"
             if verdict == dahua_probe.CAPABLE:
                 self.logger.info(line)
             elif verdict == dahua_probe.UNREACHABLE:
@@ -1561,7 +1781,7 @@ class Plugin(indigo.PluginBase):
                 self.logger.warning(line)
             return verdict
         except Exception:
-            self.logger.exception(f"probing {address} failed unexpectedly")
+            self.logger.exception(f"probing {name} failed unexpectedly")
             return dahua_probe.UNREACHABLE
 
     # --------------------------------------------------------
@@ -1578,9 +1798,13 @@ class Plugin(indigo.PluginBase):
     def probeCamera(self, valuesDict=None, typeId=None):
         """Probe a single camera by address, entered in the menu item's dialog.
 
-        A permanent diagnostic: it answers 'can this camera do smart detection'
-        without needing a device, which is exactly the question asked when a camera
-        is swapped or its firmware updated.
+        A permanent diagnostic: it answers 'what can this camera do' without
+        needing a device, which is exactly the question asked when a camera is
+        swapped or its firmware updated.
+
+        THREADED since 1.26.2, like Test All Cameras: up to five requests at eight
+        seconds each could pass Indigo's 30-second limit on a callback. Refuses to
+        run with no username or password, rather than send a blank login.
         """
         if log_startup_banner:
             log_startup_banner(self.pluginId, self.pluginDisplayName, self.pluginVersion,
@@ -1593,32 +1817,42 @@ class Plugin(indigo.PluginBase):
         if not address:
             self.logger.error("No camera address given.")
             return False
-        self._probe_and_log(address)
+        if not self._have_credentials():
+            self.logger.warning(f"{address} was not probed, because there is no camera "
+                                f"username or password. {NO_CREDENTIALS_ADVICE}.")
+            return False
+        threading.Thread(target=self._probe_address, args=(address,), daemon=True,
+                         name=f"DahuaProbe-{int(time.time())}").start()
+        self.logger.info(f"Probing {address} in the background...")
         return True
 
     def testConnection(self, valuesDict=None, typeId=None):
-        """Probe every camera this plugin knows about.
+        """Check every device this plugin has, each with its own question.
 
         THREADED, and it has to be. Indigo's UI callbacks have a ~30 second hard
         timeout, after which the client shows "Communication with the plugin timed
-        out" and the dialog is left broken. Seven cameras at three HTTP calls each
-        with an 8s timeout is up to 168 seconds — two unreachable cameras is enough
-        to blow the budget. Return at once, report progress to the event log.
+        out" and the dialog is left broken. A dozen devices at two or three HTTP
+        calls each with an 8s timeout is minutes when cameras are down. Return at
+        once, report progress to the event log.
+
+        Since 1.26.2 it asks each device the question its own start-up check asks
+        (class and channel), asks each camera for its firmware once, and refuses to
+        run with no username or password.
         """
         if log_startup_banner:
             log_startup_banner(self.pluginId, self.pluginDisplayName, self.pluginVersion,
                                extras=self._banner_extras())
+        if not self._have_credentials():
+            self.logger.warning(f"No camera was tested, because there is no camera "
+                                f"username or password. {NO_CREDENTIALS_ADVICE}.")
+            return False
         try:
-            addresses = sorted({
-                dev.pluginProps.get("address", "").strip()
-                for dev in indigo.devices.iter("self")
-                if dev.pluginProps.get("address", "").strip()
-            })
+            targets = self._probe_targets()
         except Exception:
             self.logger.exception("could not read the camera list from the devices")
             return False
 
-        if not addresses:
+        if not targets:
             # Say what was NOT checked. A sweep that covered nothing must never read
             # as a sweep that found nothing wrong.
             self.logger.warning(
@@ -1626,15 +1860,48 @@ class Plugin(indigo.PluginBase):
                 "'Probe a Camera...' to check one by address.")
             return True
 
-        threading.Thread(target=self._probe_sweep, args=(addresses,), daemon=True,
+        threading.Thread(target=self._probe_sweep, args=(targets,), daemon=True,
                          name=f"DahuaProbeSweep-{int(time.time())}").start()
-        self.logger.info(f"Probing {len(addresses)} camera(s) in the background...")
+        devices = sum(len(v) for v in targets.values())
+        self.logger.info(f"Testing {devices} device{'' if devices == 1 else 's'} on "
+                         f"{len(targets)} camera{'' if len(targets) == 1 else 's'} in "
+                         f"the background...")
         return True
 
-    def _probe_sweep(self, addresses):
+    def _probe_targets(self):
+        """{address: [(device name, class, channel)]} for every device of this
+        plugin with an address. A device whose channel setting is not valid is
+        left out and named, since its own check could not run either."""
+        targets = {}
+        for dev in indigo.devices.iter("self"):
+            address = str(dev.pluginProps.get("address", "") or "").strip()
+            if not address:
+                continue
+            channel_ok, channel = parse_channel(dev.pluginProps.get("channel", ""))
+            if not channel_ok:
+                self.logger.warning(f"{dev.name} was not tested, because its channel "
+                                    f"setting is not valid.")
+                continue
+            targets.setdefault(address, []).append(
+                (dev.name, dev.pluginProps.get("detectionClass", "person"), channel))
+        return targets
+
+    def _probe_sweep(self, targets):
         counts = {}
-        for address in addresses:
-            verdict = self._probe_and_log(address)
-            counts[verdict] = counts.get(verdict, 0) + 1
+        for address in sorted(targets):
+            answered = False
+            for name, klass, channel in targets[address]:
+                verdict = self._probe_device(address, name, klass, channel)
+                counts[verdict] = counts.get(verdict, 0) + 1
+                answered = answered or verdict != dahua_probe.UNREACHABLE
+            if answered:
+                # Once per camera, and only when it answered: asking a camera that
+                # is down costs another full timeout for nothing (1.26.2).
+                try:
+                    fw = dahua_probe.firmware(address, self.cam_user, self.cam_pass)
+                    if fw:
+                        self.logger.info(f"{address}: firmware {fw}")
+                except Exception:
+                    self.logger.exception(f"reading the firmware of {address} failed")
         self.logger.info("Probe complete: " +
                          ", ".join(f"{n} {v}" for v, n in sorted(counts.items())))

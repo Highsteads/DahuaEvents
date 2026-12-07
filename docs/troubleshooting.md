@@ -80,9 +80,9 @@ A new **Detection hold** in **Plugins → DahuaEvents → Configure** takes effe
 
 A change to a device's own **Hold override** takes effect when you click **Save** in that device's settings. A hold already counting down finishes on the old value, so the new one shows from the next detection.
 
-## Probe a Camera says UNSUPPORTED, but the device works
+## Probe a Camera says a detection is not supported
 
-**Probe a Camera...** and **Test All Cameras** only ask about people and vehicles. A camera used for a tripwire, an intrusion zone or a doorbell shows **[UNSUPPORTED]** there even when those devices work. The [plugin menu](plugin-menu.md) page explains more.
+**Probe a Camera...** asks a camera about every kind of detection, so a doorbell shows people and vehicles as not supported, and a newer camera may show no tripwire. That is only a problem for a detection you have a device for. **Test All Cameras** checks just the detections your devices use, one line per device. The [plugin menu](plugin-menu.md) page explains the answers.
 
 ## Still stuck?
 

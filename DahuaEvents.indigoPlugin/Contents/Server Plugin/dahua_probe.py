@@ -13,9 +13,14 @@
 #              Everything above the fetch_* functions is PURE — text in, verdict out,
 #              no sockets, no clock, no indigo import — so it runs under test with no
 #              hardware. The network layer is a thin shell at the bottom.
-# Author:      CliveS & Claude Sonnet 5
+# Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.5
+# Version:     1.6
+#
+# v1.6 (07-12-2026, DahuaEvents 1.26.2): fetch() waits for its turn on a camera
+# whose login is not yet proven for no longer than its own timeout, and answers
+# None ("could not tell") if the turn does not come, rather than waiting without
+# limit behind other requests to a camera that is down.
 #
 # v1.5 (07-12-2026, DahuaEvents 1.26.1):
 # - fetch() keeps its "returns None, never raises" promise for http.client's own
@@ -47,7 +52,6 @@
 # has accepted the current details, its requests go one at a time, so the first
 # refusal stops the rest. Only a hash of the details is kept, never the password.
 
-import contextlib
 import hashlib
 import http.client
 import re
@@ -152,9 +156,9 @@ def parse_rules(rule_text, channel_index=None):
         table.VideoAnalyseRule[0][2].Class=Normal               (shape B)
         table.VideoAnalyseRule[0][2].Enable=true
 
-    TWO SHAPES CONFIRMED ON REAL HARDWARE, and they disagree. Shape A (Left
-    Garage Door, captured 01-09-2026) writes the real category straight into
-    Class. Shape B (Patio, a 2021-07-07-build camera, captured 06-09-2026
+    TWO SHAPES CONFIRMED ON REAL HARDWARE, and they disagree. Shape A (one camera,
+    captured 01-09-2026) writes the real category straight into
+    Class. Shape B (an older 2.800-family camera, captured 06-09-2026
     after genuinely drawing and enabling a tripwire through the camera's own
     web UI) writes Class=Normal for every ordinary IVS rule — Class is only
     ever a real category name for the special FaceDetection entry — and puts
@@ -219,7 +223,7 @@ def assess_ivs(event_text, rule_text, klass, channel_index=None):
         # the VERDICT, not the reason string, so the device showed the
         # generic "no rule drawn on the camera" instead of "switched off at
         # the camera" — a real, different, actionable diagnosis thrown away.
-        # Found 06-09-2026 disabling a real rule on Patio as a live test.
+        # Found 06-09-2026 disabling a real rule on a camera as a live test.
         return (DISABLED,
                 f"a {code} rule exists ({names}) but is switched off at the camera{where}")
     return CAPABLE, f"an enabled {code} rule is drawn{where or ' on the camera'}"
@@ -458,14 +462,25 @@ def _note_unanswered(address, unanswered):
 
 def _one_at_a_time(address, user, password):
     """Until a camera has accepted these details, its requests take turns, so
-    that a refusal is known before the next one sends the password. Once the
-    details are accepted, requests run side by side as before."""
+    that a refusal is known before the next one sends the password. Returns the
+    camera's turn lock, or None once the details are accepted, when requests run
+    side by side as before."""
     key = _norm(address)
     with _logins_lock:
         entry = _logins.get(key)
         if entry and entry[0] == _details_key(user, password) and entry[1] == _GOOD:
-            return contextlib.nullcontext()
+            return None
         return _first_try.setdefault(key, threading.Lock())
+
+
+def _wait_for_turn(lock, timeout):
+    """Take a camera's turn lock, waiting no longer than the request's own
+    timeout (1.26.2). It used to wait without limit, so a dialog's 4-second
+    check could sit behind other requests' 8-second timeouts on a camera that
+    was down, and its time limit no longer held."""
+    if timeout is None or timeout <= 0:
+        return lock.acquire()
+    return lock.acquire(timeout=timeout)
 
 
 REFUSED_REASON = ("the camera refused the username or password; it will not be "
@@ -495,7 +510,10 @@ def fetch(address, path, user, password, timeout=HTTP_TIMEOUT):
     url = f"http://{address}{path}"
     if login_refused_for(address, user, password):
         return None                     # refused lately: do not add a failed login
-    with _one_at_a_time(address, user, password):
+    turn = _one_at_a_time(address, user, password)
+    if turn is not None and not _wait_for_turn(turn, timeout):
+        return None                     # still another request's turn: "could not tell"
+    try:
         if login_refused_for(address, user, password):
             return None                 # refused while this request waited its turn
         try:
@@ -514,6 +532,9 @@ def fetch(address, path, user, password, timeout=HTTP_TIMEOUT):
         record_login(address, user, password, accepted=True)
         _note_unanswered(address, False)
         return body
+    finally:
+        if turn is not None:
+            turn.release()
 
 
 def probe_ivs(address, user, password, klass, timeout=HTTP_TIMEOUT, channel_index=None):
@@ -661,7 +682,7 @@ def ascii_only(text):
     ASCII only; a middle dot in a summary line broke it (01-09-2026). An ampersand
     or a stray quote typed into the Camera Name or Hold field breaks device
     creation the same way — printable ASCII, but still illegal in this position —
-    found 02-09-2026 onboarding "Patio" and left unfixed until now (TRIAGE_QUEUE).
+    found 02-09-2026 onboarding a camera and left unfixed until now (TRIAGE_QUEUE).
     """
     if text is None:
         return ""

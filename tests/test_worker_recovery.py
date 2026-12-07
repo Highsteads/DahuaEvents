@@ -300,6 +300,7 @@ def test_monotonic_is_what_healthy_run_reads(monkeypatch):
     cannot make a dead stream look healthy."""
     w = dahua_worker.CameraWorker("192.0.2.1", "u", "p", None, threading.Event())
     w._connected_at = time.monotonic() - dahua_worker.HEALTHY_RUN - 1
+    w._last_data_at = time.monotonic()        # 1.26.2: healthy needs data after the connect
     assert w._was_healthy()
     w._connected_at = None
     assert not w._was_healthy()

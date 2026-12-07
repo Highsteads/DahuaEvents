@@ -6,7 +6,7 @@
 #              CONFIGURATION and must survive the shared per-camera worker
 #              reconnecting, which only says the event STREAM is reachable —
 #              a different axis entirely. Found live 06-09-2026 onboarding
-#              Patio: "Patio Tripwire" correctly settled to streamState
+#              one camera: "Camera B Tripwire" correctly settled to streamState
 #              "noRule" / errorState "no rule drawn on the camera", then was
 #              overwritten to "connected" with a CLEARED errorState within a
 #              second, because _drain_statuses broadcasts the worker's
@@ -45,7 +45,7 @@ class FakeDevice:
     test_event_log_quiet's FakeDevice has no id/errorState — this one is a
     superset, not a competing definition."""
 
-    def __init__(self, dev_id, name="Patio Tripwire"):
+    def __init__(self, dev_id, name="Camera B Tripwire"):
         self.id = dev_id
         self.name = name
         self.states = {}

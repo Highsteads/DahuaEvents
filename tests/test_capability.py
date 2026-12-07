@@ -165,7 +165,7 @@ class TestSweepIsolation(unittest.TestCase):
         self.assertTrue(reason)
 
 
-# A real VideoAnalyseRule body, shortened, from Left Garage Door on 01-09-2026.
+# A real VideoAnalyseRule body, shortened, from one camera (Camera A) on 01-09-2026.
 RULES_FACE_ONLY = """
 table.VideoAnalyseRule[0][0].Class=FaceDetection
 table.VideoAnalyseRule[0][0].Enable=false
@@ -176,25 +176,25 @@ table.VideoAnalyseRule[0][0].ObjectTypes[0]=Human
 RULES_WITH_TRIPWIRE = RULES_FACE_ONLY + """
 table.VideoAnalyseRule[0][1].Class=CrossLineDetection
 table.VideoAnalyseRule[0][1].Enable=true
-table.VideoAnalyseRule[0][1].Name=DriveLine
+table.VideoAnalyseRule[0][1].Name=GateLine
 table.VideoAnalyseRule[0][1].ObjectTypes[0]=Human
 """
 
 RULES_TRIPWIRE_OFF = RULES_FACE_ONLY + """
 table.VideoAnalyseRule[0][1].Class=CrossLineDetection
 table.VideoAnalyseRule[0][1].Enable=false
-table.VideoAnalyseRule[0][1].Name=DriveLine
+table.VideoAnalyseRule[0][1].Name=GateLine
 """
 
-# Shape B — a REAL VideoAnalyseRule body, shortened, from Patio (a 2021-07-07-
-# build camera) captured 06-09-2026 immediately after drawing and enabling a
+# Shape B — a REAL VideoAnalyseRule body, shortened, from another camera
+# (Camera B, an older 2.800-family camera) captured 06-09-2026 immediately after drawing and enabling a
 # genuine tripwire and intrusion zone through the camera's OWN web UI. Class
 # is "Normal" for BOTH ordinary IVS rules here — it is only ever a real
 # category name for the special FaceDetection entry — and the actual category
 # lives in Type, and ONLY in Type. This is the shape that made parse_rules()
 # matching on Class alone permanently blind to a real, enabled rule: NO_RULE
 # for ever, on a camera that had a rule drawn and switched on the whole time.
-RULES_PATIO_SHAPE = """
+RULES_SHAPE_B = """
 table.VideoAnalyseRule[0][0].Class=FaceDetection
 table.VideoAnalyseRule[0][0].Enable=true
 table.VideoAnalyseRule[0][0].Name=FaceDetection
@@ -232,7 +232,7 @@ class TestParseRules(unittest.TestCase):
     def test_reads_class_enabled_and_name(self):
         self.assertEqual(dp.parse_rules(RULES_WITH_TRIPWIRE),
                          [("FaceDetection", False, "FaceDetection"),
-                          ("CrossLineDetection", True, "DriveLine")])
+                          ("CrossLineDetection", True, "GateLine")])
 
     def test_empty_or_junk_gives_no_rules(self):
         for bad in ("", None, "not a config"):
@@ -242,7 +242,7 @@ class TestParseRules(unittest.TestCase):
         """The actual regression: Class=Normal carries no information on this
         firmware, and the real category is in Type, and ONLY in Type."""
         self.assertEqual(
-            dp.parse_rules(RULES_PATIO_SHAPE),
+            dp.parse_rules(RULES_SHAPE_B),
             [("FaceDetection", True, "FaceDetection"),
              ("CrossLineDetection", True, "IVS-1"),
              ("CrossRegionDetection", True, "IVS-2")])
@@ -263,13 +263,13 @@ class TestAssessIvs(unittest.TestCase):
         contract: the reason text already said correctly "a rule exists ...
         but is switched off", while the verdict thrown away that distinction
         and told the device "no rule drawn" — a real, different, actionable
-        diagnosis. Found 06-09-2026 disabling a real rule on Patio as a live
+        diagnosis. Found 06-09-2026 disabling a real rule on Camera B as a live
         test. Flipped to assert the DISABLED verdict the reason text always
         implied."""
         verdict, reason = dp.assess_ivs(IVS_EVENTS, RULES_TRIPWIRE_OFF, "crossline")
         self.assertEqual(verdict, dp.DISABLED)
         self.assertIn("switched off", reason)
-        self.assertIn("DriveLine", reason, "name the rule so it can be found")
+        self.assertIn("GateLine", reason, "name the rule so it can be found")
 
     def test_an_enabled_rule_is_capable(self):
         verdict, _ = dp.assess_ivs(IVS_EVENTS, RULES_WITH_TRIPWIRE, "crossline")
@@ -280,13 +280,13 @@ class TestAssessIvs(unittest.TestCase):
         self.assertEqual(verdict, dp.NO_RULE)
 
     def test_shape_b_tripwire_is_capable(self):
-        """The live Patio regression, driven through the real assess_ivs — not
+        """The live Camera B regression, driven through the real assess_ivs — not
         just parse_rules in isolation."""
-        verdict, _ = dp.assess_ivs(IVS_EVENTS, RULES_PATIO_SHAPE, "crossline")
+        verdict, _ = dp.assess_ivs(IVS_EVENTS, RULES_SHAPE_B, "crossline")
         self.assertEqual(verdict, dp.CAPABLE)
 
     def test_shape_b_intrusion_is_capable(self):
-        verdict, _ = dp.assess_ivs(IVS_EVENTS, RULES_PATIO_SHAPE, "crossregion")
+        verdict, _ = dp.assess_ivs(IVS_EVENTS, RULES_SHAPE_B, "crossregion")
         self.assertEqual(verdict, dp.CAPABLE)
 
     def test_firmware_without_the_event_is_unsupported_not_no_rule(self):
@@ -427,7 +427,7 @@ class TestAsciiOnly(unittest.TestCase):
         self.assertEqual(dp.ascii_only("a\x00b\tc\nd"), "a?b?c?d")
 
     def test_xml_reserved_characters_go_too(self):
-        """The actual regression: device creation for 'Patio' failed with
+        """The actual regression: device creation for one camera failed with
         `illegal character in XML tag name or value` on a printable-ASCII
         character that is nonetheless illegal in this position. Found
         02-09-2026, TRIAGE_QUEUE — every one of the five must be caught."""

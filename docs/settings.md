@@ -42,11 +42,11 @@ These are in the camera dialog you fill in when you add a camera, which opens wh
 |---|---|
 | **Camera name** | The name the devices are given, followed by what each one detects — `Drive` gives `Drive Person` and `Drive Vehicle`. Accented letters and the characters `&`, `<`, `>`, `"` and `'` become question marks. |
 | **Camera address** | The camera's network address, such as `192.168.1.64`, or a name your network knows it by. |
-| **Hold override (seconds)** | A hold for this camera's devices only. Leave it blank to use the plugin's **Detection hold**. |
+| **Hold override (seconds)** | A hold for this camera's devices only, in whole seconds. Leave it blank to use the plugin's **Detection hold**. |
 | **Check This Camera** | Asks the camera what it can do, shows the answer under **Camera reports**, and ticks each detection that will work. The [Your cameras](cameras.md) page explains the answers. |
 | **People**, **Vehicles**, **Tripwire (line crossed)**, **Intrusion (zone entered)**, **Doorbell button** | One device is created for each one ticked. People and Vehicles are ticked to start with. |
 
-If you open the camera dialog again from one of the camera's devices, its name and address are already filled in, and ticking another detection adds a device for it. Unticking one does not delete its device — delete that in Indigo if you no longer want it.
+If you open the camera dialog again from one of the camera's devices, its name, address and channel are already filled in, the detections it already has are ticked, and its hold is shown when its devices share one. Ticking another detection adds a device for it. A new address, channel or hold typed here is passed on to the camera's existing devices. A device given its own hold in its own settings keeps it unless you change the hold here. Unticking a detection does not delete its device — delete that in Indigo if you no longer want it.
 
 ## Each device's settings
 
@@ -56,6 +56,6 @@ Each device also has its own settings, which you reach by editing the device.
 |---|---|
 | **Camera address** | The address of the camera this device listens to. |
 | **Detects** | What this device listens for: **People**, **Vehicles**, **Tripwire (line crossed)**, **Intrusion (zone entered)** or **Doorbell button pressed**. |
-| **Hold override (seconds)** | A hold for this device only. Leave it blank to use the plugin's **Detection hold**. A change here takes effect when you click **Save**. |
+| **Hold override (seconds)** | A hold for this device only, in whole seconds. Leave it blank to use the plugin's **Detection hold**. A change here takes effect when you click **Save**. |
 
 Changing **Camera address** or **Detects** restarts the device, and the plugin checks the camera again straight away. Each camera can have only one device for each kind of detection, so the plugin refuses a second one and names the device that already has it. The camera dialog does the same.

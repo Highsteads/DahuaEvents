@@ -23,7 +23,7 @@ def _send(p, action, now, index=0, code="CrossLineDetection"):
 
 
 def _tripwire(p_hold="20"):
-    dev = _device(1, "Patio Tripwire", klass="crossline")
+    dev = _device(1, "Camera B Tripwire", klass="crossline")
     p = _plugin_with(dev)
     p._timers[1].hold_seconds = int(p_hold)
     return p, dev
@@ -78,7 +78,7 @@ def test_an_unknown_action_changes_nothing_and_warns_once():
     assert dev.states.get("detectionsToday") == 1, "an unknown action was counted"
     new_lines = warnings()[before:]
     assert len(new_lines) == 1, f"expected one warning, got {new_lines}"
-    assert "Bogus" in new_lines[0] and "Patio Tripwire" in new_lines[0]
+    assert "Bogus" in new_lines[0] and "Camera B Tripwire" in new_lines[0]
 
 
 def test_start_and_stop_are_unchanged():

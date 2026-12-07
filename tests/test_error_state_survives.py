@@ -39,7 +39,7 @@ class ClearingDevice:
     """Behaves like an Indigo device: any state write clears the error state
     unless the caller passes clearErrorState=False."""
 
-    def __init__(self, dev_id, name="Patio Tripwire"):
+    def __init__(self, dev_id, name="Camera B Tripwire"):
         self.id = dev_id
         self.name = name
         self.states = {}
