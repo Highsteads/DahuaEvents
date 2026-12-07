@@ -35,7 +35,11 @@ The answer belongs to that one device, so a camera whose people detection works 
 
 ## When a camera drops out
 
-If the camera closes the connection, or goes 20 seconds without even a "still here" message, the plugin sets the camera's devices to **Reconnecting**, writes a warning to the Event Log, and tries again after one second. Each failed try doubles the wait, up to one minute, so a camera that is off for a while is asked once a minute until it comes back. When it does, the devices show **Connected** again.
+If the camera closes the connection, or goes 20 seconds without even a "still here" message, the plugin sets the camera's devices to **Reconnecting**, writes a warning to the Event Log saying why, and tries again after about one second. Each failed try doubles the wait, up to one minute, so a camera that is off for a while is asked once a minute until it comes back. Each wait varies a little, so cameras that drop together do not all try again at the same instant. While a camera stays away the Event Log gets a reminder once an hour, not a line at every try. When it comes back, the devices show **Connected** again, the Event Log says how long it was away, and the next drop starts again from a one-second wait.
+
+If the camera asks for a login the plugin cannot answer, for instance because it wants HTTPS, no password is sent, so the plugin treats it like any other dropped connection and says so in the warning.
+
+If a device's own check could not tell what the camera can do, because the camera was away when the device started, the plugin asks again as soon as the camera's connection comes up.
 
 If the camera turns down the username or password, the devices show **Camera refused the login** instead, and the plugin waits 30 minutes before trying again. Trying sooner would only add failed logins, and Dahua cameras lock an account after a few of them. Saving new details in **Configure** reconnects straight away.
 

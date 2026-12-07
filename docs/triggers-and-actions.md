@@ -32,4 +32,4 @@ On a control page, each device can show its on or off state, **Last detection**,
 
 ## Actions on the devices
 
-These devices are read-only — they report what the camera saw. **Turn On**, **Turn Off** and **Toggle** write a line to the Event Log saying so and change nothing. **Send Status Request** asks the camera again whether the detection can work, which is useful after changing something in the camera's settings.
+These devices are read-only — they report what the camera saw. **Turn On**, **Turn Off** and **Toggle** write a line to the Event Log saying so and change nothing. **Send Status Request** asks the camera again whether the detection can work, which is useful after changing something in the camera's settings. On a device that has not started, such as a second device for the same camera and detection, it asks nothing and writes a warning saying why.

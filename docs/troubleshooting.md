@@ -9,7 +9,7 @@ Each section starts with what you see, then what it means and what to do.
 
 ## The Event Log says "No camera credentials yet"
 
-The plugin has no camera username and password. Fill them in under **Plugins → DahuaEvents → Configure** and click **Save**, and the plugin connects to the cameras straight away. If you put them in the shared file the [Settings](settings.md) page describes instead, choose **Plugins → DahuaEvents → Reload** afterwards, because the plugin reads that file only when it starts.
+The plugin has no camera username and password, so it sends nothing to the cameras, and each device shows **no camera username or password set**. Fill them in under **Plugins → DahuaEvents → Configure** and click **Save**, and the plugin connects to the cameras straight away. If you put them in the shared file the [Settings](settings.md) page describes instead, choose **Plugins → DahuaEvents → Reload** afterwards, because the plugin reads that file only when it starts.
 
 ## A device shows "no rule drawn on the camera"
 
@@ -38,7 +38,7 @@ The camera's firmware cannot send this detection, whatever its settings.
 
 ## A device shows "Reconnecting"
 
-The plugin cannot reach the camera, or has lost it, and is trying again, waiting no more than a minute between tries. The Event Log has a line saying why.
+The plugin cannot reach the camera, or has lost it, and is trying again, waiting no more than a minute between tries. The Event Log has a warning saying why when the connection was lost, and a reminder each hour while it stays down.
 
 - Check the camera has power and is on the network — open its own web page from a browser.
 - Check the address in the device matches the camera's current address. If the router has given the camera a new address, change it in the device's settings.

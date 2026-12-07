@@ -154,7 +154,8 @@ import plugin as plugin_module
 
 
 class FakeDevice:
-    def __init__(self, name="Drive Person"):
+    def __init__(self, name="Drive Person", dev_id=1):
+        self.id = dev_id               # every Indigo device has one; _write_on_off keys on it
         self.name = name
         self.states = {}
 

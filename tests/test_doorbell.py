@@ -54,8 +54,18 @@ class TestAssessDoorbell(unittest.TestCase):
     def test_no_event_list_is_unreachable_not_unsupported(self):
         self.assertEqual(dp.assess_doorbell("", "type=AD110")[0], dp.UNREACHABLE)
 
-    def test_missing_device_type_does_not_raise(self):
-        self.assertEqual(dp.assess_doorbell(CAMERA_EVENTS, None)[0], dp.UNSUPPORTED)
+    def test_missing_device_type_is_could_not_tell(self):
+        """None is a failed request, which says nothing about the device. Until
+        1.26.1 it read as "not a doorbell", a blocked verdict that held a working
+        doorbell in red until someone re-checked it by hand (F129)."""
+        verdict, reason = dp.assess_doorbell(CAMERA_EVENTS, None)
+        self.assertEqual(verdict, dp.UNREACHABLE)
+        self.assertIn("device type", reason)
+
+    def test_an_empty_device_type_reply_is_still_refused(self):
+        """An answer with no type in it is an answer, and an ordinary camera that
+        gives it is still not a doorbell."""
+        self.assertEqual(dp.assess_doorbell(CAMERA_EVENTS, "")[0], dp.UNSUPPORTED)
 
     def test_parse_device_type(self):
         self.assertEqual(dp.parse_device_type("type=AD110\r\n"), "AD110")

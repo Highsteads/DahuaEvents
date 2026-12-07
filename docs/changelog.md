@@ -7,6 +7,22 @@ nav_order: 10
 
 The newest version is at the top.
 
+## 1.26.1 — 7 December 2026
+
+A round of fixes from a full review of the plugin, most of them about what happens when a camera drops out or something odd comes back from it.
+
+**A camera that drops out is back within a second or two.** Each failed try doubles the wait before the next, up to a minute, which is right while a camera is away. But the wait never went back down, so once a camera had been away for a few minutes, every later blip, even weeks later, cost a minute of missed detections before the plugin tried again. Now the wait starts again from one second after a connection that was working properly. The waits also vary a little, so cameras that drop together no longer all try again at the same instant.
+
+**One warning per outage.** A camera that was away used to put a warning in the Event Log at every failed try, about one a minute for as long as it was gone. Now there is one warning when the connection is lost, saying why in plain words, a reminder each hour it stays down with the number of tries, and one line when it is back. The device still shows **Reconnecting** the whole time.
+
+**A camera's connection can no longer stop for good without anyone knowing.** An unusual reply from the camera at the moment its connection started could end the part of the plugin that listens to that camera, with its devices left showing **Connected** and nothing behind them. Now that cannot end it, anything else unexpected is reported, and the plugin starts a new listener, no more than once a minute, unless the camera has already said it cannot send anything its devices need.
+
+**No login is sent without a username and password.** With nothing filled in, the plugin used to send every camera an empty login every half hour, which the camera refused and which might count towards locking its account, and then the devices blamed the camera. Now nothing is sent until the details are filled in, and the devices say **no camera username or password set**.
+
+**Only a real refusal counts as one.** A camera that asked for a login the plugin could not even answer, for instance because it wanted HTTPS, was recorded as having refused the password and left alone for 30 minutes. No password was sent, so it cannot count towards a lock. Now it is reported as what it is, and the plugin keeps trying as for any other fault.
+
+**Smaller fixes.** A doorbell whose type could not be read for a moment is now "could not tell" rather than "not a doorbell", which left it in red until someone checked it by hand. A device whose check could not tell, because the camera was away when the device started, is checked again once the camera's connection comes up, so a camera with smart detection switched off no longer shows healthy. **Send Status Request** on a device that never started, such as a duplicate, leaves it in error and says why, rather than showing it **Connected**. A device that is disabled, or a plugin stopped, in the middle of a detection now switches off. One failed state change no longer loses the detections queued behind it, and a device that failed to switch off is tried again. An old check that finished late, after a newer one or after the device stopped, no longer overwrites the newer answer, and a listener being replaced can no longer show the camera's devices as **Connected** or undo a refused login of new details.
+
 ## 1.26 — 1 December 2026
 
 **Camera refused the login now shows.** Indigo keeps its own copy of each device's list of states, taken when the device was made, and does not look at the plugin's list again. So a device made before 1.22 could not show **Camera refused the login**, and one made before 1.20 could not show **No rule drawn on the camera**: Indigo refused the change and logged an error instead. Every device in this house was affected. Now each device asks Indigo to read the plugin's list again when it starts, so every status the plugin knows can be shown.

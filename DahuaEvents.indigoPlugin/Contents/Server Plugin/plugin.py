@@ -58,7 +58,20 @@
 #              keeps a device's own copy and never re-reads Devices.xml, so
 #              devices made before 1.22 refused "loginRefused" (and some
 #              before 1.20 refused "noRule") as an invalid enumeration value.
-# Version:     1.26
+#              1.26.1 (07-12-2026) fixes batch DH1 of the 07-Dec deep review:
+#              a camera worker that dies is replaced; the reconnect wait starts
+#              again after a healthy stream and is spread a little; a stopped
+#              worker can no longer paint devices connected or undo a refusal;
+#              a 401 that sent no password is not a refused login; no login is
+#              sent while the username or password is blank; a doorbell whose
+#              type could not be read is "could not tell"; a "could not tell"
+#              verdict is checked again when the stream connects; a lost
+#              stream is one warning, then an hourly reminder, then one line
+#              when it is back; Send Status Request leaves a device that never
+#              started alone; one failed write costs one item; an old check
+#              cannot overwrite a newer one; and a device stopped mid-detection
+#              is switched off.
+# Version:     1.26.1
 try:
     import indigo
 except ImportError:
@@ -84,7 +97,9 @@ import dahua_probe
 from dahua_stream import HoldTimer, drain
 from dahua_worker import CameraWorker
 from dahua_worker import LOGIN_REFUSED as WORKER_LOGIN_REFUSED
+from dahua_worker import RECONNECTING as WORKER_RECONNECTING
 from dahua_worker import STOPPED as WORKER_STOPPED
+from dahua_worker import UNSUPPORTED as WORKER_UNSUPPORTED
 
 # Camera credentials: IndigoSecrets.py first, PluginConfig as the fallback.
 # Per-key try/except so a missing single key does not blank the others.
@@ -104,7 +119,7 @@ except ImportError:
 # ============================================================
 
 PLUGIN_ID      = "com.clives.indigoplugin.dahuaevents"
-PLUGIN_VERSION = "1.26"
+PLUGIN_VERSION = "1.26.1"
 
 DEFAULT_HOLD_SECONDS = 20
 
@@ -173,6 +188,18 @@ DRAIN_TICK = 0.5
 # Total time shutdown will spend waiting for workers, however many cameras
 # there are. Indigo force-kills a plugin that does not quit politely.
 SHUTDOWN_BUDGET = 2.0
+
+# A camera's worker that has died (not stopped, not halted as unsupported) is
+# replaced, but no more often than this, so a fault that kills every new worker
+# at once cannot turn into a request to the camera every half second.
+REVIVE_INTERVAL = 60
+
+# While a camera's stream stays down, the Event Log is reminded this often
+# rather than warned at every failed try (about once a minute).
+DOWN_REMINDER = 3600
+
+# Shown on a device while the plugin has no camera username or password.
+NO_CREDENTIALS = "no camera username or password set"
 
 
 # ============================================================
@@ -248,6 +275,21 @@ def channels_overlap(a, b):
     return a is None or b is None or a == b
 
 
+def how_long(seconds):
+    """A duration as a person says it: "under a minute", "3 minutes",
+    "1 hour and 5 minutes"."""
+    minutes = int(max(0, seconds) // 60)
+    if minutes < 1:
+        return "under a minute"
+    hours, minutes = divmod(minutes, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} hour{'' if hours == 1 else 's'}")
+    if minutes:
+        parts.append(f"{minutes} minute{'' if minutes == 1 else 's'}")
+    return " and ".join(parts)
+
+
 def worker_is_current(worker, codes):
     """True when a camera's running worker already asks for exactly these codes.
 
@@ -281,12 +323,19 @@ class Plugin(indigo.PluginBase):
         self.max_on_seconds = self._max_on_from_prefs(pluginPrefs)
         self.log_activity = self._log_activity_from_prefs(pluginPrefs)
 
-        # Runtime state. OWNERSHIP, deliberately: everything below is touched only
-        # by the plugin's main thread (Indigo dispatches every callback on it), with
-        # the single exception of _events, which is the thread-safe hand-off from the
-        # workers. No other lock is needed, and none is taken.
+        # Runtime state. OWNERSHIP (corrected 1.26.1, it used to claim one thread):
+        # three kinds of thread touch it. Indigo's callback thread (deviceStartComm,
+        # deviceStopComm, dialogs, actions) adds and removes routes, timers and
+        # workers. The concurrent thread (runConcurrentThread -> _drain_once) reads
+        # them, writes device states and may replace a dead worker. Settle threads
+        # write _blocked, _unsettled and device states. So every loop over these
+        # dicts takes a copy (list(...)) first, a settle drops its answer when the
+        # device has moved on (_settle_gen), statuses from a replaced worker are
+        # dropped (_worker_gen), and _worker_lock keeps two threads from starting
+        # workers for one camera at once. _events and _statuses are the
+        # thread-safe hand-off from the workers.
         self._events   = queue.Queue()       # (address, Event) from the workers
-        self._statuses = queue.Queue()       # (address, status, detail) from the workers
+        self._statuses = queue.Queue()       # (address, status, detail, worker gen)
         self._workers  = {}                  # address -> CameraWorker
         self._stops    = {}                  # address -> threading.Event
         self._timers   = {}                  # device id -> HoldTimer
@@ -297,6 +346,15 @@ class Plugin(indigo.PluginBase):
                                               # it, None when it does not
         self._unknown_actions = set()        # (code, action) already warned about
         self._counter_day = datetime.now().strftime("%Y-%m-%d")
+        self._worker_lock = threading.RLock()
+        self._worker_serial = 0
+        self._worker_gen = {}                # address -> generation of its current worker
+        self._revived_at = {}                # address -> monotonic time of the last revive
+        self._settle_gen = {}                # device id -> generation of its latest settle
+        self._unsettled  = {}                # address -> device ids last judged UNREACHABLE
+        self._down       = {}                # address -> stream outage record (warnings)
+        self._written    = {}                # device id -> onOffState last written
+        self._write_failures = set()         # device ids whose hold write keeps failing
 
         # Boot logs nothing — Indigo's own start line is enough (25-05-2026 convention).
 
@@ -405,18 +463,23 @@ class Plugin(indigo.PluginBase):
         down in parallel; the joins are then a formality. They are daemon threads, so
         a straggler dies with the process and is not worth waiting for.
         """
-        for stop in list(self._stops.values()):
-            stop.set()
-        for worker in list(self._workers.values()):
-            worker.stop()                 # closes the socket, unblocking a pending read
+        with self._worker_lock:
+            workers = list(self._workers.values())
+            for stop in list(self._stops.values()):
+                stop.set()
+            for worker in workers:
+                worker.stop()             # closes the socket, unblocking a pending read
+            # Anything a stopping worker still says is from a superseded worker
+            # from here on, and is dropped by _drain_statuses (1.26.1).
+            self._workers.clear()
+            self._stops.clear()
+            self._worker_gen.clear()
 
         deadline = time.monotonic() + SHUTDOWN_BUDGET
-        for worker in list(self._workers.values()):
+        for worker in workers:
             worker.join(timeout=max(0.0, deadline - time.monotonic()))
 
-        still_running = [w.name for w in self._workers.values() if w.is_alive()]
-        self._workers.clear()
-        self._stops.clear()
+        still_running = [w.name for w in workers if w.is_alive()]
         if still_running:
             # Say it rather than leaving a silent delay for someone to wonder about.
             self.logger.debug(f"{len(still_running)} worker(s) still winding down; "
@@ -486,6 +549,20 @@ class Plugin(indigo.PluginBase):
         if not addresses:
             return
         self._stop_all_workers()
+        if not self._have_credentials():
+            # Blank details would only send an empty login to every camera, which
+            # it refuses, and that may count towards locking the account (1.26.1).
+            for address in addresses:
+                for dev_id in list(self._by_camera.get(address, {}).values()):
+                    self._bump_settle_gen(dev_id)       # drop any check in flight
+                    dev = indigo.devices.get(dev_id)
+                    if dev is not None:
+                        self._mark_error(dev, NO_CREDENTIALS)
+            self.logger.warning(
+                f"The camera username or password is now blank, so "
+                f"{len(addresses)} camera(s) have been disconnected. Fill both in "
+                f"under Configure to connect again.")
+            return
         for address in addresses:
             self._ensure_worker(address)
             for key, dev_id in list(self._by_camera.get(address, {}).items()):
@@ -497,7 +574,22 @@ class Plugin(indigo.PluginBase):
     # Device lifecycle — stage 3
     # --------------------------------------------------------
 
+    def _have_credentials(self):
+        return bool(self.cam_user and self.cam_pass)
+
+    def _bump_settle_gen(self, dev_id):
+        """Move this device's settle generation on, so any check still in flight
+        for it drops its answer (1.26.1). Returns the new generation."""
+        gen = self._settle_gen.get(dev_id, 0) + 1
+        self._settle_gen[dev_id] = gen
+        return gen
+
     def deviceStartComm(self, dev):
+        # Whatever an earlier run of this device settled belongs to that run: a
+        # stale blocked pair could otherwise be put back by a "connected" status
+        # before this start's own check answers (1.26.1).
+        self._blocked[dev.id] = None
+        self._bump_settle_gen(dev.id)
         dev = self._refresh_state_list(dev)
         address = dev.pluginProps.get("address", "").strip()
         klass   = dev.pluginProps.get("detectionClass", "person")
@@ -535,6 +627,14 @@ class Plugin(indigo.PluginBase):
         self._timers[dev.id] = HoldTimer(self._hold_for(dev), self.max_on_seconds)
         self._by_camera.setdefault(address, {})[route_key(klass, channel)] = dev.id
         dev.updateStateOnServer("onOffState", False, clearErrorState=False)
+        self._written[dev.id] = False
+
+        if not self._have_credentials():
+            # No worker and no check: either would send a blank login, which the
+            # camera refuses, and the device would then blame the camera (1.26.1).
+            # The route is kept, so saving details in Configure connects it.
+            self._mark_error(dev, NO_CREDENTIALS)
+            return
         # A (re)start begins from a clean slate: _settle_device below decides the
         # device's fault afresh. This is the one deliberate clear outside a
         # verdict — every state write in this file passes clearErrorState=False,
@@ -551,10 +651,24 @@ class Plugin(indigo.PluginBase):
 
     def _start_settle(self, dev_id, address, klass, channel=None):
         """Run _settle_device in its own thread. The channel is passed only when
-        there is one, so a device for every channel calls it exactly as before."""
+        there is one, so a device for every channel calls it exactly as before.
+
+        Each settle takes a new generation for the device. Settles can overlap
+        (a restart, an edit, a status request, new credentials) and finish in any
+        order, so one whose generation is no longer the device's latest, or whose
+        device has stopped, drops its answer instead of writing it (1.26.1)."""
+        gen = self._bump_settle_gen(dev_id)
         args = (dev_id, address, klass) + (() if channel is None else (channel,))
-        threading.Thread(target=self._settle_device, args=args,
+        threading.Thread(target=self._settle_device, args=args, kwargs={"gen": gen},
                          daemon=True, name=f"DahuaVerdict-{dev_id}").start()
+
+    def _settle_is_stale(self, dev_id, gen):
+        """True when a settle of this generation must not write: a newer settle
+        has started, or the device has stopped. gen None is a direct call, which
+        is always current."""
+        if gen is None:
+            return False
+        return self._settle_gen.get(dev_id) != gen or dev_id not in self._timers
 
     def _route_clash(self, address, klass, channel, dev_id):
         """The id of another RUNNING device on this camera that would hear the same
@@ -568,16 +682,28 @@ class Plugin(indigo.PluginBase):
                 return owner_id
         return None
 
-    def _settle_device(self, dev_id, address, klass, channel=None):
+    def _settle_device(self, dev_id, address, klass, channel=None, gen=None):
         """Decide and show what this one device can actually do."""
         try:
             if channel is None:
                 verdict, reason = self._verdict_for(address, klass)
             else:
                 verdict, reason = self._verdict_for(address, klass, channel)
+            if self._settle_is_stale(dev_id, gen):
+                self.logger.debug(f"device {dev_id}: an older check finished after a "
+                                  f"newer one or after the device stopped; ignored")
+                return
             dev = indigo.devices.get(dev_id)
             if dev is None:
                 return
+            # "Could not tell" is checked again the first time this camera's
+            # stream connects (1.26.1). Without that, a camera that was away at
+            # start showed connected and healthy once the stream came up, even
+            # with SMD off or no rule drawn, and the question was never asked again.
+            if verdict == dahua_probe.UNREACHABLE:
+                self._unsettled.setdefault(address, set()).add(dev_id)
+            else:
+                self._unsettled.get(address, set()).discard(dev_id)
             # BLOCKED means the CAMERA has told us this class cannot fire until
             # something changes there — no rule drawn, switched off, or the
             # firmware doesn't support it. That is a fact about configuration,
@@ -621,8 +747,21 @@ class Plugin(indigo.PluginBase):
     def deviceStopComm(self, dev):
         address = dev.pluginProps.get("address", "").strip()
         klass   = dev.pluginProps.get("detectionClass", "person")
-        self._timers.pop(dev.id, None)
+        self._bump_settle_gen(dev.id)            # a check still in flight writes nothing
+        timer = self._timers.pop(dev.id, None)
         self._blocked.pop(dev.id, None)
+        self._written.pop(dev.id, None)
+        self._write_failures.discard(dev.id)
+        for pending in list(self._unsettled.values()):
+            pending.discard(dev.id)
+        if timer is not None and timer.is_on:
+            # Stopped mid-detection: nothing will ever switch it off once its timer
+            # is gone, so anything reading onOffState would see a detection that is
+            # not happening, until the device next started (1.26.1).
+            try:
+                dev.updateStateOnServer("onOffState", False, clearErrorState=False)
+            except Exception:
+                self.logger.exception(f"could not switch {dev.name} off as it stopped")
         if address in self._by_camera:
             # Only this device's own route. A duplicate that never took the route
             # must not remove the device that holds it (1.21). Matched on the id
@@ -636,6 +775,8 @@ class Plugin(indigo.PluginBase):
             if not self._by_camera[address]:
                 del self._by_camera[address]
                 self._stop_worker(address)
+                self._down.pop(address, None)
+                self._unsettled.pop(address, None)
         self.logger.debug(f"deviceStopComm: {dev.name}")
 
     @staticmethod
@@ -752,7 +893,7 @@ class Plugin(indigo.PluginBase):
 
     def _codes_for_camera(self, address):
         """The union of event codes the devices on this camera actually need."""
-        return {CLASS_CODES[route_class(k)] for k in self._by_camera.get(address, {})
+        return {CLASS_CODES[route_class(k)] for k in list(self._by_camera.get(address, {}))
                 if route_class(k) in CLASS_CODES} or set(dahua_probe.SMART_CODES)
 
     def _refresh_state_list(self, dev):
@@ -795,20 +936,31 @@ class Plugin(indigo.PluginBase):
         and returned — Vehicle never got its code, and never once switched on in 26
         days while Person on the same camera switched 1,105 times. So a running
         worker is kept only when it already asks for every code needed now.
+
+        Each worker carries a generation, put on every status it sends, so a
+        status from a worker that has since been replaced or stopped cannot paint
+        the camera's devices (1.26.1). No worker starts without a username and
+        password: it would only send the camera a blank login.
         """
-        codes = self._codes_for_camera(address)
-        if worker_is_current(self._workers.get(address), codes):
+        if not self._have_credentials():
             return
-        if address in self._workers:
-            self._stop_worker(address)
-        stop = threading.Event()
-        worker = CameraWorker(address, self.cam_user, self.cam_pass,
-                              self._events, stop,
-                              status_cb=lambda a, s, d: self._statuses.put((a, s, d)),
-                              codes=codes)
-        self._stops[address]   = stop
-        self._workers[address] = worker
-        worker.start()
+        with self._worker_lock:
+            codes = self._codes_for_camera(address)
+            if worker_is_current(self._workers.get(address), codes):
+                return
+            if address in self._workers:
+                self._stop_worker(address)
+            self._worker_serial += 1
+            gen = self._worker_serial
+            stop = threading.Event()
+            worker = CameraWorker(
+                address, self.cam_user, self.cam_pass, self._events, stop,
+                status_cb=lambda a, s, d, g=gen: self._statuses.put((a, s, d, g)),
+                codes=codes)
+            self._worker_gen[address] = gen
+            self._stops[address]   = stop
+            self._workers[address] = worker
+            worker.start()
 
     def _stop_worker(self, address):
         """Stop one camera's worker.
@@ -818,8 +970,10 @@ class Plugin(indigo.PluginBase):
         polite-quit deadline. It is a daemon thread; waiting three seconds for it
         bought nothing and risked everything.
         """
-        stop = self._stops.pop(address, None)
-        worker = self._workers.pop(address, None)
+        with self._worker_lock:
+            stop = self._stops.pop(address, None)
+            worker = self._workers.pop(address, None)
+            self._worker_gen.pop(address, None)
         if stop:
             stop.set()
         if worker:
@@ -843,7 +997,22 @@ class Plugin(indigo.PluginBase):
         if action.sensorAction == indigo.kSensorAction.RequestStatus:
             address = dev.pluginProps.get("address", "").strip()
             klass = dev.pluginProps.get("detectionClass", "person")
-            _ok, channel = parse_channel(dev.pluginProps.get("channel", ""))
+            channel_ok, channel = parse_channel(dev.pluginProps.get("channel", ""))
+            if dev.id not in self._timers or not channel_ok:
+                # deviceStartComm refused this device (no address, a bad channel,
+                # or a duplicate) and gave it no route. A capable verdict would
+                # clear its error and show it Connected while it can never switch
+                # on (1.26.1), so it is left as it is and the reason given.
+                why = getattr(dev, "errorState", "") or "it has not started"
+                self.logger.warning(
+                    f"{dev.name} is not running ({why}), so there is nothing to "
+                    f"re-check. Correct its settings and it will start.")
+                return
+            if not self._have_credentials():
+                self.logger.warning(
+                    f"{dev.name}: there is no camera username or password yet, so the "
+                    f"camera was not asked. Fill them in under Configure.")
+                return
             self.logger.info(f"{dev.name}: re-checking the camera...")
             self._start_settle(dev.id, address, klass, channel)
         elif action.sensorAction in (indigo.kSensorAction.TurnOn,
@@ -877,9 +1046,12 @@ class Plugin(indigo.PluginBase):
 
     def _drain_once(self):
         """One tick. The WHOLE body is wrapped: a surprise in one event must cost
-        that event, not the loop that drives every camera in the house."""
+        that event, not the loop that drives every camera in the house. Each stage
+        also guards its own items (1.26.1), so one bad item costs that item, not
+        the rest of the batch or the stages after it."""
         try:
             self._drain_statuses()
+            self._revive_dead_workers()
             self._drain_events()
             self._expire_holds()
             self._roll_day_if_needed()
@@ -889,70 +1061,170 @@ class Plugin(indigo.PluginBase):
             self.logger.exception("event drain failed; continuing")
             self.sleep(DRAIN_TICK)     # do not spin on a repeating fault
 
+    def _revive_dead_workers(self):
+        """Replace a camera's worker that has died while the camera still has
+        devices (1.26.1).
+
+        A worker ends normally only when it is stopped (then it is no longer in
+        self._workers) or when the camera cannot send anything its devices need
+        (last_status UNSUPPORTED, which more asking will not change). Anything
+        else is a surprise, and before 1.26.1 nothing noticed: the devices sat on
+        Connected with no stream behind them. A new worker checks the shared login
+        memory before it sends anything, so a refused login is never retried early,
+        and REVIVE_INTERVAL stops a fault that kills every worker at once from
+        asking the camera every tick.
+        """
+        now = time.monotonic()
+        for address, worker in list(self._workers.items()):
+            if getattr(worker, "ident", None) is None or worker.is_alive():
+                continue                       # not started yet, or running
+            if getattr(worker, "last_status", None) in (WORKER_UNSUPPORTED, WORKER_STOPPED):
+                continue
+            stop = self._stops.get(address)
+            if (stop is not None and stop.is_set()) or address not in self._by_camera:
+                continue
+            if now - self._revived_at.get(address, now - REVIVE_INTERVAL) < REVIVE_INTERVAL:
+                continue
+            self._revived_at[address] = now
+            self.logger.warning(f"{address}: the camera's connection worker had stopped "
+                                f"unexpectedly, so a new one has been started")
+            self._ensure_worker(address)
+
     def _drain_statuses(self):
         statuses, overflowed = drain(self._statuses)
-        for address, status, detail in statuses:
-            if status != "connected":
-                # The stream has dropped, failed or been replaced, so a Stop that
-                # was on its way may never arrive. Every device of this camera that
-                # is on gets the normal hold, as if it had (1.21). "connected" is
-                # left out: the worker re-affirms it every few minutes while
-                # healthy, and a fresh connection carries no news about old events.
-                self._stream_lost(address)
-            if status == WORKER_STOPPED:
-                # A worker we stopped on purpose. Since 1.18 that happens while
-                # the plugin runs (a camera's stream is replaced when a second
-                # device needs another event code), and "stopped" is not one of
-                # the streamState values, so writing it logged an error per
-                # device. The replacement worker reports its own status.
-                continue
-            for dev_id in self._by_camera.get(address, {}).values():
-                dev = indigo.devices.get(dev_id)
-                if dev is None:
-                    continue
-                blocked = self._blocked.get(dev_id)
-                if status == "connected" and blocked:
-                    # This device's own settled verdict — no rule drawn,
-                    # switched off, or unsupported — is a camera-CONFIG fact.
-                    # The shared per-camera worker reconnecting says only that
-                    # the event STREAM is reachable, which is a different axis
-                    # and has no bearing on it. Painting the device "connected"
-                    # here is exactly the failure this plugin exists to catch:
-                    # a camera that looks perfectly healthy and will never
-                    # fire. So the verdict itself goes back (1.20): until then
-                    # the connected status was skipped, and a device that had
-                    # heard "reconnecting" during a blip stayed on it after the
-                    # stream came back. A fresh Send Status Request (or a device
-                    # restart) is what re-settles the verdict, not the stream.
-                    dev.updateStateOnServer("streamState", blocked[0],
-                                            clearErrorState=False)
-                    dev.setErrorStateOnServer(blocked[1])
-                    continue
-                dev.updateStateOnServer("streamState", status, clearErrorState=False)
-                if status == "unsupported":
-                    dev.setErrorStateOnServer(
-                    dahua_probe.ascii_only(detail) or "camera cannot emit smart detections")
-                elif status == WORKER_LOGIN_REFUSED:
-                    # Shown in red until the stream connects again (1.22).
-                    dev.setErrorStateOnServer("camera refused the login")
-                elif status == "connected":
-                    dev.setErrorStateOnServer("")
-            if detail:
-                # Written out as two direct calls rather than the one-line ternary
-                # this used to be (level = self.logger.warning if ... else ...;
-                # level(line)). The suite's structural guards match on a literal
-                # self.logger.<level>(...) call, so a bound-method alias made this
-                # WARNING invisible to them: it was not counted by the "no fault
-                # line was lost" guard, and could have been demoted to info with the
-                # whole suite still green. test_no_logger_method_is_reached_through
-                # _an_alias now forbids the alias so it cannot come back.
-                line = f"{address}: {status} — {detail}"
-                if status == "connected":
-                    self.logger.info(line)
-                else:
-                    self.logger.warning(line)
+        for item in statuses:
+            # One status at a time: a failed write must cost that status, not the
+            # rest of the batch, the events behind it, or the hold expiry (1.26.1).
+            try:
+                self._apply_status(item)
+            except self.StopThread:
+                raise
+            except Exception:
+                self.logger.exception(f"could not apply a camera status ({item[1]!r})")
         if overflowed:
             self.logger.warning("status queue is running behind — a camera is flapping")
+
+    def _apply_status(self, item):
+        address, status, detail = item[0], item[1], item[2]
+        gen = item[3] if len(item) > 3 else None
+        if gen is not None and gen != self._worker_gen.get(address):
+            # From a worker that has been replaced or stopped (1.26.1). Its stream
+            # is gone, so a Stop may have been lost with it and the hold still
+            # applies, but nothing it says may reach the devices or the log: a
+            # straggler's "connected" used to clear a refusal of the new details.
+            if status != "connected":
+                self._stream_lost(address)
+            return
+        if status != "connected":
+            # The stream has dropped, failed or been replaced, so a Stop that
+            # was on its way may never arrive. Every device of this camera that
+            # is on gets the normal hold, as if it had (1.21). "connected" is
+            # left out: the worker re-affirms it every few minutes while
+            # healthy, and a fresh connection carries no news about old events.
+            self._stream_lost(address)
+        if status == WORKER_STOPPED:
+            # A worker we stopped on purpose. Since 1.18 that happens while
+            # the plugin runs (a camera's stream is replaced when a second
+            # device needs another event code), and "stopped" is not one of
+            # the streamState values, so writing it logged an error per
+            # device. The replacement worker reports its own status.
+            return
+        # A copy: deviceStartComm and deviceStopComm change this camera's routes
+        # on Indigo's callback thread while this runs on the concurrent one, and
+        # a live loop over it would end the batch with "dictionary changed size
+        # during iteration" (1.26.1).
+        for dev_id in list(self._by_camera.get(address, {}).values()):
+            dev = indigo.devices.get(dev_id)
+            if dev is None:
+                continue
+            blocked = self._blocked.get(dev_id)
+            if status == "connected" and blocked:
+                # This device's own settled verdict — no rule drawn,
+                # switched off, or unsupported — is a camera-CONFIG fact.
+                # The shared per-camera worker reconnecting says only that
+                # the event STREAM is reachable, which is a different axis
+                # and has no bearing on it. Painting the device "connected"
+                # here is exactly the failure this plugin exists to catch:
+                # a camera that looks perfectly healthy and will never
+                # fire. So the verdict itself goes back (1.20): until then
+                # the connected status was skipped, and a device that had
+                # heard "reconnecting" during a blip stayed on it after the
+                # stream came back. A fresh Send Status Request (or a device
+                # restart) is what re-settles the verdict, not the stream.
+                dev.updateStateOnServer("streamState", blocked[0],
+                                        clearErrorState=False)
+                dev.setErrorStateOnServer(blocked[1])
+                continue
+            dev.updateStateOnServer("streamState", status, clearErrorState=False)
+            if status == "unsupported":
+                dev.setErrorStateOnServer(
+                dahua_probe.ascii_only(detail) or "camera cannot emit smart detections")
+            elif status == WORKER_LOGIN_REFUSED:
+                # Shown in red until the stream connects again (1.22).
+                dev.setErrorStateOnServer("camera refused the login")
+            elif status == "connected":
+                dev.setErrorStateOnServer("")
+        if status == "connected":
+            self._stream_is_back(address)
+            self._resettle_unsettled(address)
+        if status == WORKER_RECONNECTING:
+            # Every failed try used to be its own warning, about one a minute for
+            # as long as a camera was away (1.26.1). Now one warning, an hourly
+            # reminder, and one line when it is back.
+            self._stream_is_down(address, detail)
+        elif detail:
+            # Written out as two direct calls rather than the one-line ternary
+            # this used to be (level = self.logger.warning if ... else ...;
+            # level(line)). The suite's structural guards match on a literal
+            # self.logger.<level>(...) call, so a bound-method alias made this
+            # WARNING invisible to them: it was not counted by the "no fault
+            # line was lost" guard, and could have been demoted to info with the
+            # whole suite still green. test_no_logger_method_is_reached_through
+            # _an_alias now forbids the alias so it cannot come back.
+            line = f"{address}: {status} — {detail}"
+            if status == "connected":
+                self.logger.info(line)
+            else:
+                self.logger.warning(line)
+
+    def _stream_is_down(self, address, detail):
+        """Warn once when a camera's stream is lost, then at most every
+        DOWN_REMINDER while it stays down, with how many tries have failed."""
+        now = time.monotonic()
+        down = self._down.get(address)
+        reason = detail or "the connection failed"
+        if down is None:
+            self._down[address] = {"since": now, "warned": now, "tries": 1}
+            self.logger.warning(
+                f"{address}: lost the camera's event stream, because {reason}. Its "
+                f"devices show Reconnecting while the plugin keeps trying.")
+            return
+        down["tries"] += 1
+        if now - down["warned"] >= DOWN_REMINDER:
+            down["warned"] = now
+            self.logger.warning(
+                f"{address}: the camera's event stream is still down after "
+                f"{down['tries']} tries over {how_long(now - down['since'])}. The last "
+                f"try failed because {reason}.")
+
+    def _stream_is_back(self, address):
+        down = self._down.pop(address, None)
+        if down is not None:
+            self.logger.info(f"{address}: the camera's event stream is back after "
+                             f"{how_long(time.monotonic() - down['since'])}.")
+
+    def _resettle_unsettled(self, address):
+        """Ask again, once, about each device of this camera whose last check
+        could not tell (1.26.1): the stream connecting shows the camera is there
+        now. Bounded: a device is asked again only after a new "could not tell",
+        and the stream says "connected" at most every few minutes."""
+        pending = self._unsettled.pop(address, None)
+        if not pending:
+            return
+        routes = list(self._by_camera.get(address, {}).items())
+        for key, dev_id in routes:
+            if dev_id in pending and dev_id in self._timers:
+                self._start_settle(dev_id, address, route_class(key), route_channel(key))
 
     def _drain_events(self):
         """Block briefly so an idle plugin costs nothing, then take what is waiting.
@@ -967,10 +1239,16 @@ class Plugin(indigo.PluginBase):
         except queue.Empty:
             return
         now = time.monotonic()
-        self._apply(first, now)
         items, overflowed = drain(self._events)
-        for item in items:
-            self._apply(item, now)
+        for item in [first] + items:
+            # One event at a time (1.26.1): a failed write used to lose every
+            # event drained behind it, for good.
+            try:
+                self._apply(item, now)
+            except self.StopThread:
+                raise
+            except Exception:
+                self.logger.exception("could not apply a camera event")
         if overflowed:
             self.logger.warning(
                 "event queue is running behind — a camera is producing detections "
@@ -1034,18 +1312,38 @@ class Plugin(indigo.PluginBase):
                     self._write_on_off(dev, timer.is_on)
 
     def _expire_holds(self):
+        """Switch off what has run its hold, one device at a time.
+
+        HoldTimer.tick() switches the timer off before the state is written, so
+        a write that failed used to leave the device on with its timer off, and
+        nothing tried again until the next detection of that class. Now any
+        device whose last written state differs from its timer is written again
+        on the next tick, and the fault is logged once, not every tick (1.26.1).
+        """
         now = time.monotonic()
         for dev_id, timer in list(self._timers.items()):
-            if timer.tick(now):
+            try:
+                changed = timer.tick(now)
+                if not changed and self._written.get(dev_id, timer.is_on) == timer.is_on:
+                    continue
                 dev = indigo.devices.get(dev_id)
-                if dev is not None:
-                    self._write_on_off(dev, timer.is_on)
-                    if timer.cleared_by_cap:
-                        minutes = timer.max_on_seconds // 60
-                        self.logger.info(
-                            f"{dev.name}: no stop arrived from the camera "
-                            f"{minutes} minute{'' if minutes == 1 else 's'} after the "
-                            f"last detection, so it has been cleared")
+                if dev is None:
+                    continue
+                self._write_on_off(dev, timer.is_on)
+                self._write_failures.discard(dev_id)
+                if changed and timer.cleared_by_cap:
+                    minutes = timer.max_on_seconds // 60
+                    self.logger.info(
+                        f"{dev.name}: no stop arrived from the camera "
+                        f"{minutes} minute{'' if minutes == 1 else 's'} after the "
+                        f"last detection, so it has been cleared")
+            except self.StopThread:
+                raise
+            except Exception:
+                if dev_id not in self._write_failures:
+                    self._write_failures.add(dev_id)
+                    self.logger.exception(f"could not switch device {dev_id} off at the "
+                                          f"end of its hold; trying again each tick")
 
     def _roll_day_if_needed(self):
         """Zero the daily counters when the date changes.
@@ -1093,6 +1391,7 @@ class Plugin(indigo.PluginBase):
         whichever way the checkbox is set.
         """
         dev.updateStateOnServer("onOffState", on, clearErrorState=False)
+        self._written[dev.id] = on       # what _expire_holds compares its timer with
         line = f"{dev.name}: {'DETECTED' if on else 'clear'}"
         if self.log_activity:
             self.logger.info(line)

@@ -90,7 +90,7 @@ class _Harness(unittest.TestCase):
         FakeWorker.made = []
         self.p = make_plugin(dahuaUser="viewer", dahuaPass="old-pass", holdSeconds="20")
         self.settled = []
-        self.p._settle_device = lambda dev_id, address, klass: self.settled.append(dev_id)
+        self.p._settle_device = lambda dev_id, address, klass, *a, **k: self.settled.append(dev_id)
 
     def tearDown(self):
         plugin_module.CameraWorker = self._real_worker

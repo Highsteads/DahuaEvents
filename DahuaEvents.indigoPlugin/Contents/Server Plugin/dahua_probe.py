@@ -14,8 +14,19 @@
 #              no sockets, no clock, no indigo import — so it runs under test with no
 #              hardware. The network layer is a thin shell at the bottom.
 # Author:      CliveS & Claude Sonnet 5
-# Date:        01-11-2026
-# Version:     1.4
+# Date:        07-12-2026
+# Version:     1.5
+#
+# v1.5 (07-12-2026, DahuaEvents 1.26.1):
+# - fetch() keeps its "returns None, never raises" promise for http.client's own
+#   errors too (IncompleteRead, BadStatusLine, LineTooLong, InvalidURL). They are
+#   not OSErrors, so one escaped and could end a camera's worker thread for good.
+# - A 401 counts as a refused login only when the refused request carried the
+#   username and password (the one-try handler's LOGIN_REFUSED_TEXT). A 401 the
+#   plugin could not even answer, such as after a redirect to HTTPS, used to be
+#   recorded as a wrong password and held the camera off for 30 minutes.
+# - assess_doorbell answers "could not tell" when the device type could not be
+#   read, instead of "not a doorbell", which stuck a working doorbell in red.
 #
 # v1.4 (01-11-2026): the checks can be asked about ONE channel of an NVR
 # (channel_index, 0-based like the camera's own tables and event lines). They
@@ -38,6 +49,7 @@
 
 import contextlib
 import hashlib
+import http.client
 import re
 import threading
 import time
@@ -233,6 +245,12 @@ def assess_doorbell(event_text, type_text):
         return UNREACHABLE, "camera did not return an event list"
     if DOORBELL_CODE in codes:
         return CAPABLE, f"advertises {DOORBELL_CODE}, the button-press event"
+    if type_text is None:
+        # The type request failed (fetch returns None), which says nothing about
+        # what the device is. Like assess() and assess_ivs(), "did not answer"
+        # stays apart from "said no": UNSUPPORTED is a blocked verdict and would
+        # hold a working doorbell in red until someone re-checked it by hand.
+        return UNREACHABLE, "could not read the device type"
     model = parse_device_type(type_text)
     if model.upper().startswith(DOORBELL_TYPE_PREFIXES):
         return (CAPABLE,
@@ -327,8 +345,24 @@ LOGIN_REFUSED_TEXT = "login refused"
 
 
 def is_login_refused(exc):
-    """True when an exception means the camera turned the credentials down."""
-    return isinstance(exc, urllib.error.HTTPError) and exc.code == 401
+    """True when an exception means the camera turned the credentials down.
+
+    Only a 401 on a request that CARRIED the username and password counts, and
+    that is exactly the one _OneTryDigestAuthHandler raises with
+    LOGIN_REFUSED_TEXT (for Basic too: the digest handler runs first, sees the
+    Basic header on the retry, and raises). A 401 the plugin could not answer at
+    all, because no password is registered for where it ended up (a redirect to
+    HTTPS) or the camera asked for a scheme urllib does not speak, sent no
+    password, so it cannot count towards an account lock and is not a refusal.
+    """
+    return (isinstance(exc, urllib.error.HTTPError) and exc.code == 401
+            and getattr(exc, "msg", None) == LOGIN_REFUSED_TEXT)
+
+
+def is_login_unanswered(exc):
+    """True for a 401 that sent no username or password: see is_login_refused."""
+    return (isinstance(exc, urllib.error.HTTPError) and exc.code == 401
+            and not is_login_refused(exc))
 
 
 def make_opener(url, user, password):
@@ -364,6 +398,7 @@ _REFUSED = "refused"
 _logins_lock = threading.Lock()
 _logins      = {}           # address -> (details hash, _GOOD or _REFUSED, monotonic time)
 _first_try   = {}           # address -> Lock, held while the details are unproven
+_unanswered  = set()        # addresses whose last answer was a 401 we could not answer
 
 
 def _details_key(user, password):
@@ -403,6 +438,22 @@ def forget_logins():
     with _logins_lock:
         _logins.clear()
         _first_try.clear()
+        _unanswered.clear()
+
+
+def login_unanswered(address):
+    """True when this camera's last answer was a login the plugin could not
+    answer (see is_login_unanswered), and nothing has worked since."""
+    with _logins_lock:
+        return _norm(address) in _unanswered
+
+
+def _note_unanswered(address, unanswered):
+    with _logins_lock:
+        if unanswered:
+            _unanswered.add(_norm(address))
+        else:
+            _unanswered.discard(_norm(address))
 
 
 def _one_at_a_time(address, user, password):
@@ -420,6 +471,19 @@ def _one_at_a_time(address, user, password):
 REFUSED_REASON = ("the camera refused the username or password; it will not be "
                   "asked again for up to 30 minutes, or until you save new details "
                   "in Configure or reload the plugin")
+
+# A 401 that sent no password: see is_login_unanswered. No address in it.
+UNANSWERED_REASON = ("the camera asked for a login on a different address, perhaps "
+                     "HTTPS, so no username or password was sent")
+
+
+def _no_answer_reason(address, user, password, default):
+    """Why a first request came back empty, as well as can be told."""
+    if login_refused_for(address, user, password):
+        return REFUSED_REASON
+    if login_unanswered(address):
+        return UNANSWERED_REASON
+    return default
 
 
 def fetch(address, path, user, password, timeout=HTTP_TIMEOUT):
@@ -440,10 +504,15 @@ def fetch(address, path, user, password, timeout=HTTP_TIMEOUT):
         except urllib.error.HTTPError as exc:
             if is_login_refused(exc):
                 record_login(address, user, password, accepted=False)
+            elif is_login_unanswered(exc):
+                _note_unanswered(address, True)
             return None
-        except (urllib.error.URLError, OSError, ValueError):
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
+            # http.client's own errors (IncompleteRead, BadStatusLine, InvalidURL)
+            # are not OSErrors, and urllib does not wrap them (1.26.1).
             return None
         record_login(address, user, password, accepted=True)
+        _note_unanswered(address, False)
         return body
 
 
@@ -457,9 +526,8 @@ def probe_ivs(address, user, password, klass, timeout=HTTP_TIMEOUT, channel_inde
         events = fetch(address, "/cgi-bin/eventManager.cgi?action=getExposureEvents",
                        user, password, timeout)
         if events is None:
-            if login_refused_for(address, user, password):
-                return UNREACHABLE, REFUSED_REASON
-            return UNREACHABLE, "no answer on port 80"
+            return UNREACHABLE, _no_answer_reason(address, user, password,
+                                                  "no answer on port 80")
         rules = fetch(address, "/cgi-bin/configManager.cgi?action=getConfig&name=VideoAnalyseRule",
                       user, password, timeout)
         return assess_ivs(events, rules, klass, channel_index)
@@ -477,9 +545,8 @@ def probe_doorbell(address, user, password, timeout=HTTP_TIMEOUT):
         events = fetch(address, "/cgi-bin/eventManager.cgi?action=getExposureEvents",
                        user, password, timeout)
         if events is None:
-            if login_refused_for(address, user, password):
-                return UNREACHABLE, REFUSED_REASON
-            return UNREACHABLE, "no answer on port 80"
+            return UNREACHABLE, _no_answer_reason(address, user, password,
+                                                  "no answer on port 80")
         dtype = fetch(address, "/cgi-bin/magicBox.cgi?action=getDeviceType",
                       user, password, timeout)
         return assess_doorbell(events, dtype)
@@ -511,9 +578,9 @@ def _probe(address, user, password, timeout=HTTP_TIMEOUT, channel_index=None):
     events = fetch(address, "/cgi-bin/eventManager.cgi?action=getExposureEvents",
                    user, password, timeout)
     if events is None:
-        if login_refused_for(address, user, password):
-            return UNREACHABLE, REFUSED_REASON
-        return UNREACHABLE, "no answer on port 80 (wrong address, credentials, or camera down)"
+        return UNREACHABLE, _no_answer_reason(
+            address, user, password,
+            "no answer on port 80 (wrong address, credentials, or camera down)")
 
     smd = fetch(address, "/cgi-bin/configManager.cgi?action=getConfig&name=SmartMotionDetect",
                 user, password, timeout)
@@ -557,9 +624,8 @@ def capabilities(address, user, password, timeout=DIALOG_TIMEOUT, channel_index=
         events = fetch(address, "/cgi-bin/eventManager.cgi?action=getExposureEvents",
                        user, password, timeout)
         if events is None:
-            if login_refused_for(address, user, password):
-                return {k: (UNREACHABLE, REFUSED_REASON) for k in classes}
-            return {k: (UNREACHABLE, "no answer from the camera") for k in classes}
+            reason = _no_answer_reason(address, user, password, "no answer from the camera")
+            return {k: (UNREACHABLE, reason) for k in classes}
 
         smd    = fetch(address, "/cgi-bin/configManager.cgi?action=getConfig&name=SmartMotionDetect",
                        user, password, timeout)

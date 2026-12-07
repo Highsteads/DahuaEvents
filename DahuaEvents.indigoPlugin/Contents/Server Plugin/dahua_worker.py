@@ -13,8 +13,24 @@
 #              the capability check halts rather than retrying for ever — quiet, back
 #              off, then stop.
 # Author:      CliveS & Claude Sonnet 5
-# Date:        01-11-2026
-# Version:     1.3
+# Date:        07-12-2026
+# Version:     1.4
+#
+# v1.4 (07-12-2026, DahuaEvents 1.26.1):
+# - The reconnect wait starts again from one second after a stream that was
+#   connected and healthy. It used to be reset only by a stop, so once a worker
+#   had built the wait up to a minute, every later drop, however brief, waited a
+#   minute before the first retry. Each wait also varies by a fifth either way,
+#   so cameras that drop together do not all retry in step.
+# - Nothing can end the thread without saying so. A surprise in the up-front
+#   event-list check used to end it silently, leaving the devices on Connected
+#   with no stream; now it is reported as RECONNECTING, last_status records it,
+#   and the plugin starts a new worker.
+# - A worker told to stop while its connection was opening goes quietly. It
+#   used to record a good login and say CONNECTED, which could wipe the record
+#   of a refusal of the new details saved in Configure.
+# - A failed connection is described in plain words (describe_failure) rather
+#   than as a Python exception.
 #
 # v1.3 (01-11-2026): an event already read off the socket is no longer left
 # waiting for the next packet. select() watches the SOCKET, but Python's HTTP
@@ -49,10 +65,12 @@
 # 03-Sep-2026, Perceptive Automation project root. Fixed at the source rather
 # than relying on the watchdog knowing to be lenient with this plugin.
 
+import random
 import select
 import socket
 import threading
 import time
+import urllib.error
 
 import dahua_probe
 from dahua_stream import StreamParser
@@ -71,6 +89,10 @@ def attach_path(codes):
 # "the camera never came back" when it simply was not asked.
 BACKOFF_START = 1
 BACKOFF_MAX   = 60
+
+# Each wait is the backoff times a random factor in this range, never past
+# BACKOFF_MAX, so cameras that drop at the same moment do not retry in step.
+JITTER = (0.8, 1.2)
 
 # After the camera turns the username or password down. Trying again sooner
 # only adds failed logins, and Dahua locks an account after a few of them; a
@@ -95,6 +117,12 @@ READ_TIMEOUT  = 20
 # empty, and plugin.py only logs when detail is truthy).
 STATUS_REAFFIRM = 300
 
+# A stream that stayed connected at least this long counts as having been
+# healthy, so its drop starts the reconnect wait again from BACKOFF_START. Long
+# enough that a camera which accepts the connection and then drops it at once
+# still backs off, rather than being asked every second.
+HEALTHY_RUN   = READ_TIMEOUT
+
 # How long we ever sit inside select() before looking at the stop flag again. This
 # is the single number that decides how fast the plugin can quit, because a thread
 # blocked in read() cannot be interrupted: closing the response from another thread
@@ -108,6 +136,31 @@ RECONNECTING = "reconnecting"
 UNSUPPORTED  = "unsupported"
 LOGIN_REFUSED = "loginRefused"
 STOPPED      = "stopped"
+
+
+def describe_failure(exc):
+    """A failed or dropped connection in plain words, for the Event Log.
+
+    Never includes a URL, username or password: the exceptions that reach here
+    carry none (credentials go through the password manager, not the URL), and
+    only the exception's own short text is used.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 401:
+            return ("the camera asked for a login on a different address, perhaps "
+                    "HTTPS, so no username or password was sent")
+        return f"the camera answered with an error (HTTP {exc.code})"
+    reason = getattr(exc, "reason", None) if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return "the camera did not answer in time"
+    text = str(exc)
+    if text == "no heartbeat from the camera":
+        return "the camera stopped sending its five-second heartbeat"
+    if text == "camera closed the stream":
+        return "the camera closed the connection"
+    if isinstance(reason, OSError) and getattr(reason, "strerror", None):
+        return f"the camera could not be reached ({reason.strerror})"
+    return f"the connection failed ({type(exc).__name__})"
 
 
 class CameraWorker(threading.Thread):
@@ -129,10 +182,16 @@ class CameraWorker(threading.Thread):
         self._stop      = stop_event
         self._status_cb = status_cb
         self._response  = None
+        self._connected_at = None       # monotonic time the current stream opened
         self.events_seen = 0
+        # The last status this worker reported. Read by the plugin to decide
+        # whether a dead worker should be replaced: one that halted as
+        # UNSUPPORTED must not be, or the camera is asked again for nothing.
+        self.last_status = None
 
     # ----------------------------------------------------------
     def _set_status(self, status, detail=""):
+        self.last_status = status
         if self._status_cb:
             try:
                 self._status_cb(self.address, status, detail)
@@ -169,9 +228,17 @@ class CameraWorker(threading.Thread):
         stays open but stops being useful.
         """
         parser = StreamParser()
+        self._connected_at = None
         self._response = self._open()
+        if self._stop.is_set():
+            # Told to stop while the connection was opening, perhaps because new
+            # details were saved in Configure. Recording a good login here would
+            # replace the camera's record of a refusal of the NEW details (one
+            # slot per camera), and CONNECTED would paint its devices healthy.
+            return
         # The camera took these details, so the checks may run side by side again.
         dahua_probe.record_login(self.address, self._user, self._password, accepted=True)
+        self._connected_at = time.monotonic()
         self._set_status(CONNECTED)
         last_data = time.monotonic()
         last_reaffirm = last_data
@@ -203,16 +270,33 @@ class CameraWorker(threading.Thread):
                 self._queue.put((self.address, event))
 
     def run(self):
+        """The whole thread, guarded. Whatever happens, the plugin hears about it:
+        a thread that ends silently leaves its devices on Connected with no stream
+        behind them, which is the failure this plugin exists to prevent. A surprise
+        is reported as RECONNECTING (with last_status saying so), and the plugin's
+        drain loop starts a new worker for a camera that still has devices."""
+        try:
+            self._run()
+        except Exception as exc:             # noqa: BLE001 - last line of defence
+            if not self._stop.is_set():
+                self._set_status(RECONNECTING,
+                                 f"the camera worker failed unexpectedly "
+                                 f"({type(exc).__name__}) and will be restarted")
+
+    def _run(self):
         # The capability check happens ONCE, up front, and asks only whether this
         # camera can emit ANY of the codes we want. Whether each individual class
         # will actually fire is a per-DEVICE question, decided in deviceStartComm
         # and shown on that device — a camera may do SMD perfectly while having no
         # IVS rule drawn, and halting the whole stream for that would take the
         # working half down with the broken one.
-        advertised = dahua_probe.parse_event_list(
-            dahua_probe.fetch(self.address,
-                              "/cgi-bin/eventManager.cgi?action=getExposureEvents",
-                              self._user, self._password) or "")
+        try:
+            advertised = dahua_probe.parse_event_list(
+                dahua_probe.fetch(self.address,
+                                  "/cgi-bin/eventManager.cgi?action=getExposureEvents",
+                                  self._user, self._password) or "")
+        except Exception:                    # noqa: BLE001 - "could not tell", not fatal
+            advertised = set()               # empty never halts: the stream decides
         # A code the firmware sends WITHOUT listing it (a doorbell's button, see
         # dahua_probe.UNADVERTISED_CODES) counts as offered, or a doorbell-only
         # camera would be halted here for ever over an event it really does send.
@@ -238,11 +322,10 @@ class CameraWorker(threading.Thread):
                 if self._stop.wait(remaining):
                     break
                 continue
-            wait = backoff
+            refused = False
             try:
                 self._pump()
                 backoff = BACKOFF_START          # a clean run resets the penalty
-                wait = backoff
             except Exception as exc:             # noqa: BLE001 - one camera, one failure
                 if self._stop.is_set():
                     break
@@ -251,15 +334,32 @@ class CameraWorker(threading.Thread):
                     # top of the loop reports it and waits.
                     dahua_probe.record_login(self.address, self._user, self._password,
                                              accepted=False)
-                    wait = 0
+                    refused = True
                 else:
-                    self._set_status(RECONNECTING, f"{type(exc).__name__}: {exc}")
+                    if self._was_healthy():
+                        # A stream that ran properly has dropped: a fresh fault,
+                        # not the next step of an old outage (1.26.1). Without
+                        # this the wait only ever grew while the worker lived.
+                        backoff = BACKOFF_START
+                    self._set_status(RECONNECTING, describe_failure(exc))
             finally:
                 self._close_response()
+            wait = 0 if refused else self._jittered(backoff)
             if self._stop.wait(wait):
                 break
             backoff = min(backoff * 2, BACKOFF_MAX)
         self._set_status(STOPPED)
+
+    def _was_healthy(self):
+        """True when the stream that just ended had connected and stayed up for
+        at least HEALTHY_RUN seconds."""
+        return (self._connected_at is not None
+                and time.monotonic() - self._connected_at >= HEALTHY_RUN)
+
+    @staticmethod
+    def _jittered(backoff):
+        """The wait for this backoff, spread by JITTER and never past the cap."""
+        return min(backoff * random.uniform(*JITTER), BACKOFF_MAX)
 
     def _buffered(self):
         """True when the response holds stream data that select() cannot see.

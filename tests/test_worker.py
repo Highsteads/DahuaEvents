@@ -221,20 +221,28 @@ class TestReconnection(unittest.TestCase):
         was testing its own arithmetic and never touched the code. Uncapped doubling
         reaches an hour, which reads as "the camera never came back" when it simply
         was not asked.
+
+        The spread (JITTER, 1.26.1) is switched off here so the cap is reached
+        exactly; test_worker_recovery checks the cap holds with it on.
         """
-        with WorkerHarness() as h:
-            waits = []
-            real_wait = h.stop.wait
+        original_jitter = dahua_worker.JITTER
+        dahua_worker.JITTER = (1.0, 1.0)
+        try:
+            with WorkerHarness() as h:
+                waits = []
+                real_wait = h.stop.wait
 
-            def recording_wait(timeout=None):
-                waits.append(timeout)
-                if len(waits) >= 12:          # enough for 2**12 to blow any cap
-                    h.stop.set()
-                return real_wait(0)           # never actually sleep
+                def recording_wait(timeout=None):
+                    waits.append(timeout)
+                    if len(waits) >= 12:          # enough for 2**12 to blow any cap
+                        h.stop.set()
+                    return real_wait(0)           # never actually sleep
 
-            h.stop.wait = recording_wait
-            h.worker.start()
-            h.worker.join(timeout=5)
+                h.stop.wait = recording_wait
+                h.worker.start()
+                h.worker.join(timeout=5)
+        finally:
+            dahua_worker.JITTER = original_jitter
 
         self.assertGreaterEqual(len(waits), 8, "expected repeated reconnect attempts")
         self.assertTrue(all(w <= dahua_worker.BACKOFF_MAX for w in waits),
